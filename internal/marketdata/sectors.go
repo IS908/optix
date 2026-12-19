@@ -54,29 +54,51 @@ type SectorSnapshot struct {
 	Warnings []string      `json:"warnings,omitempty"`
 }
 
+// SectorMode picks which session the sector card describes.
+type SectorMode int
+
+const (
+	// SectorsLatest: the newest daily row, which during regular hours is today's
+	// still-forming bar (basis delayed). What `pulse` wants: the market now.
+	SectorsLatest SectorMode = iota
+	// SectorsCompleted: the last COMPLETED regular session only; today's forming
+	// bar is ignored. What `postclose` wants, so the sector card, the watchlist
+	// quotes and the charts all describe the same session.
+	SectorsCompleted
+)
+
 // FetchSectorSnapshot fetches the 11 sector ETFs' official daily bars and
 // builds the sector card. A source failure degrades to all-missing + warning;
 // it never returns an error (same absent-not-error contract as pulse).
-func FetchSectorSnapshot(ctx context.Context, pythonBin string, now time.Time) SectorSnapshot {
+func FetchSectorSnapshot(ctx context.Context, pythonBin string, now time.Time, mode SectorMode) SectorSnapshot {
 	symbols := make([]string, 0, len(SectorETFs))
 	for _, e := range SectorETFs {
 		symbols = append(symbols, e.Symbol)
 	}
 	bars, err := RawDailyBars(ctx, pythonBin, symbols, "1mo")
 	if err != nil {
-		out := BuildSectorSnapshot(nil, now)
+		out := BuildSectorSnapshot(nil, now, mode)
 		out.Warnings = append(out.Warnings, "sectors: "+err.Error())
 		return out
 	}
-	return BuildSectorSnapshot(bars, now)
+	return BuildSectorSnapshot(bars, now, mode)
 }
 
 // BuildSectorSnapshot is the pure half of FetchSectorSnapshot.
-func BuildSectorSnapshot(bars map[string][]DailyBar, now time.Time) SectorSnapshot {
+func BuildSectorSnapshot(bars map[string][]DailyBar, now time.Time, mode SectorMode) SectorSnapshot {
 	out := SectorSnapshot{AsOf: now.UTC(), Sectors: []SectorQuote{}}
 	expected := intelshared.LastCompletedSession(now).Format("2006-01-02")
 	for _, etf := range SectorETFs {
 		rows := bars[etf.Symbol]
+		if mode == SectorsCompleted {
+			done := make([]DailyBar, 0, len(rows))
+			for _, r := range rows {
+				if r.Date <= expected {
+					done = append(done, r)
+				}
+			}
+			rows = done
+		}
 		if len(rows) < 2 {
 			out.Missing = append(out.Missing, etf.Symbol)
 			continue

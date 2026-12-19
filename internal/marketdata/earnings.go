@@ -25,6 +25,9 @@ type EarningsEvent struct {
 	// income statement catches up, so both are frequently nil.
 	RevenueEstimate *float64
 	RevenueReported *float64
+	// RevenueCurrency: the issuer's reporting currency the revenue figures are
+	// in (TWD/KRW/CNY for ADRs) — NOT necessarily USD. Empty when unknown.
+	RevenueCurrency string
 }
 
 // RawEarnings fetches raw Yahoo earnings-date rows for arbitrary stock tickers.
@@ -57,6 +60,7 @@ type rawEarningsRow struct {
 	EPSSurprisePct *float64 `json:"eps_surprise_pct"`
 	RevenueEst     *float64 `json:"revenue_estimate"`
 	RevenueRep     *float64 `json:"revenue_reported"`
+	RevenueCcy     string   `json:"revenue_currency"`
 }
 
 func parseRawEarnings(raw []byte) (map[string][]EarningsEvent, error) {
@@ -86,6 +90,7 @@ func parseRawEarnings(raw []byte) (map[string][]EarningsEvent, error) {
 				EPSSurprisePct:  r.EPSSurprisePct,
 				RevenueEstimate: r.RevenueEst,
 				RevenueReported: r.RevenueRep,
+				RevenueCurrency: r.RevenueCcy,
 			})
 		}
 	}

@@ -134,11 +134,20 @@ def test_symbol_meta_maps_fields_and_drops_failures(monkeypatch):
 # ---- earnings revenue enrichment -------------------------------------------
 
 class FakeEarningsTicker:
-    def __init__(self, dates, calendar=None, stmt=None, calendar_error=False):
+    def __init__(self, dates, calendar=None, stmt=None, calendar_error=False, info=None):
         self._dates, self._calendar, self._stmt = dates, calendar, stmt
         self._calendar_error = calendar_error
+        self._info = info
         self.calendar_reads = 0
         self.stmt_reads = 0
+        self.info_reads = 0
+
+    @property
+    def info(self):
+        self.info_reads += 1
+        if self._info is None:
+            raise RuntimeError("quoteSummary unavailable")
+        return self._info
 
     def get_earnings_dates(self, limit):
         return self._dates
@@ -172,16 +181,19 @@ def test_earnings_attaches_revenue_estimate_to_upcoming_row(monkeypatch):
     past = _now_et() - pd.Timedelta(days=80, hours=-16)
     frame = _earnings_frame([(upcoming, 0.5, float("nan"), float("nan")), (past, 0.4, 0.5, 25.0)])
     tk = FakeEarningsTicker(frame, calendar={"Earnings Date": [(upcoming + pd.Timedelta(days=1)).date()],
-                                             "Revenue Average": 29089947860})
+                                             "Revenue Average": 29089947860},
+                            info={"financialCurrency": "usd"})
     fake_yf(monkeypatch, Ticker=lambda sym: tk)
 
     rows = fetcher.fetch_earnings_dates(["TSLA"])["TSLA"]
 
     assert rows[0]["eps_reported"] is None and rows[0]["timing"] == "postmarket"
     assert rows[0]["revenue_estimate"] == 29089947860.0 and rows[0]["revenue_reported"] is None
+    assert rows[0]["revenue_currency"] == "USD"
     # The 80-day-old report is outside the lookup window: no statement fetch,
     # no revenue, EPS fields intact.
     assert rows[1]["eps_reported"] == 0.5 and rows[1]["revenue_reported"] is None
+    assert rows[1]["revenue_currency"] is None  # no figure → no currency label
     assert tk.stmt_reads == 0
 
 
@@ -192,13 +204,42 @@ def test_earnings_attaches_reported_revenue_from_matching_quarter(monkeypatch):
     quarter_end = (reported - pd.Timedelta(days=40)).normalize().tz_localize(None)
     older = quarter_end - pd.Timedelta(days=91)
     stmt = pd.DataFrame({quarter_end: [5.4e10], older: [4.1e10]}, index=["Operating Revenue"])
-    tk = FakeEarningsTicker(frame, stmt=stmt)
+    tk = FakeEarningsTicker(frame, stmt=stmt, info={"financialCurrency": "KRW"})
     fake_yf(monkeypatch, Ticker=lambda sym: tk)
 
-    row = fetcher.fetch_earnings_dates(["MU"])["MU"][0]
+    row = fetcher.fetch_earnings_dates(["SKHY"])["SKHY"][0]
 
     assert row["revenue_reported"] == 5.4e10 and row["revenue_estimate"] is None
+    # ADR revenue is in the issuer's reporting currency, and says so.
+    assert row["revenue_currency"] == "KRW"
     assert tk.calendar_reads == 0  # no upcoming row → no calendar round trip
+
+
+def test_earnings_revenue_currency_is_none_when_yahoo_does_not_say(monkeypatch):
+    """The figure is kept but the currency stays None (Go labels it "unknown");
+    it must never default to USD."""
+    fetcher = load_fetcher()
+    reported = _now_et() - pd.Timedelta(days=2, hours=-16)
+    frame = _earnings_frame([(reported, 1.0, 1.2, 20.0)])
+    quarter_end = (reported - pd.Timedelta(days=40)).normalize().tz_localize(None)
+    stmt = pd.DataFrame({quarter_end: [5.4e10]}, index=["Total Revenue"])
+    fake_yf(monkeypatch, Ticker=lambda sym: FakeEarningsTicker(frame, stmt=stmt, info=None))
+
+    row = fetcher.fetch_earnings_dates(["X"])["X"][0]
+    assert row["revenue_reported"] == 5.4e10
+    assert row["revenue_currency"] is None
+
+
+def test_earnings_skips_currency_lookup_when_no_revenue_attached(monkeypatch):
+    fetcher = load_fetcher()
+    reported = _now_et() - pd.Timedelta(days=2, hours=-16)
+    frame = _earnings_frame([(reported, 1.0, 1.2, 20.0)])
+    tk = FakeEarningsTicker(frame, stmt=pd.DataFrame(), info={"financialCurrency": "USD"})
+    fake_yf(monkeypatch, Ticker=lambda sym: tk)
+
+    row = fetcher.fetch_earnings_dates(["X"])["X"][0]
+    assert row["revenue_reported"] is None and row["revenue_currency"] is None
+    assert tk.info_reads == 0  # no extra HTTP round trip for nothing
 
 
 def test_earnings_never_attaches_a_stale_quarter(monkeypatch):
@@ -238,7 +279,7 @@ def _render(tmp_path, payload):
 def test_render_charts_writes_both_pngs(tmp_path):
     pytest.importorskip("matplotlib")
     proc = _render(tmp_path, {
-        "session_date": "2026-12-18",
+        "sectors_session": "2026-12-18", "watchlist_session": "2026-12-18",
         "sectors": [{"symbol": "XLK", "name": "Technology", "change_pct": 1.69},
                     {"symbol": "XLE", "name": "Energy", "change_pct": -0.4}],
         "watchlist": [{"symbol": "MU", "change_pct": -6.22}, {"symbol": "ASTS", "change_pct": 8.32}],
@@ -256,7 +297,7 @@ def test_render_charts_writes_both_pngs(tmp_path):
 def test_render_charts_skips_empty_series_and_bad_rows(tmp_path):
     pytest.importorskip("matplotlib")
     proc = _render(tmp_path, {
-        "session_date": "2026-12-18",
+        "watchlist_session": "mixed sessions, latest 2026-12-18",
         "sectors": [],
         "watchlist": [{"symbol": "MU", "change_pct": -6.22}, {"symbol": "BAD", "change_pct": None},
                       {"symbol": "NOKEY"}],

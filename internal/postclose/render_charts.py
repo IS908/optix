@@ -5,9 +5,12 @@ Usage:
     python render_charts.py <output_dir>   (JSON payload on stdin)
 
 Payload:
-    {"session_date": "YYYY-MM-DD",
+    {"sectors_session": "YYYY-MM-DD", "watchlist_session": "YYYY-MM-DD",
      "sectors":   [{"symbol", "name", "change_pct"}, ...],
      "watchlist": [{"symbol", "change_pct"}, ...]}
+
+Each chart is captioned with ITS OWN session label: the two series are fetched
+separately and must not be assumed to describe the same day.
 
 Writes sectors_overview.png / watchlist_movers.png (each only when its series
 is non-empty) and prints {"files": [...], "warnings": [...]} to stdout.
@@ -99,23 +102,24 @@ def main():
     out_dir = os.path.abspath(sys.argv[1])
     payload = json.load(sys.stdin)
     os.makedirs(out_dir, exist_ok=True)
-    session = payload.get("session_date") or "latest session"
-    subtitle = f"Regular-session close vs previous close, {session} · yfinance daily bars"
+    def subtitle(key):
+        session = payload.get(key) or "session date unknown"
+        return f"Regular-session close vs previous close, {session} · yfinance daily bars"
 
     charts = [
-        ("sectors_overview.png", "US sectors (SPDR sector ETFs)",
+        ("sectors_overview.png", "US sectors (SPDR sector ETFs)", subtitle("sectors_session"),
          _rows(payload.get("sectors"), lambda it: f'{it.get("name") or it["symbol"]} ({it["symbol"]})')),
-        ("watchlist_movers.png", "Watchlist movers",
+        ("watchlist_movers.png", "Watchlist movers", subtitle("watchlist_session"),
          _rows(payload.get("watchlist"), lambda it: it["symbol"])),
     ]
     files, warnings = [], []
-    for name, title, rows in charts:
+    for name, title, sub, rows in charts:
         if not rows:
             warnings.append(f"{name}: no data to plot, skipped")
             continue
         path = os.path.join(out_dir, name)
         try:
-            _draw(plt, rows, title, subtitle, path)
+            _draw(plt, rows, title, sub, path)
             files.append(path)
         except Exception as e:  # one bad chart must not lose the other
             warnings.append(f"{name}: {e}")

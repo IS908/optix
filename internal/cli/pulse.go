@@ -107,7 +107,7 @@ official close; a sector that fails to fetch is listed in missing[].`,
 				sectorsWG.Add(1)
 				go func() {
 					defer sectorsWG.Done()
-					sectors = marketdata.FetchSectorSnapshot(ctx, pythonBin, now)
+					sectors = marketdata.FetchSectorSnapshot(ctx, pythonBin, now, marketdata.SectorsLatest)
 				}()
 			}
 			snap, err := svc.Snapshot(ctx, view, withSpark)

@@ -90,7 +90,7 @@ func TestBuildSectorSnapshotOrderMissingAndBasis(t *testing.T) {
 	delete(bars, "XLE")                                        // source returned nothing
 	bars["XLRE"] = []DailyBar{{Date: "2026-12-18", Close: 44}} // one row: no previous close
 	bars["XLK"] = []DailyBar{{Date: "2026-12-17", Close: 165.48}, {Date: "2026-12-18", Close: 168.27}}
-	got := BuildSectorSnapshot(bars, afterClose)
+	got := BuildSectorSnapshot(bars, afterClose, SectorsLatest)
 	if len(got.Sectors) != 9 || got.Sectors[0].Symbol != "XLK" || got.Sectors[1].Symbol != "XLY" {
 		t.Fatalf("sectors = %+v", got.Sectors)
 	}
@@ -109,19 +109,19 @@ func TestBuildSectorSnapshotOrderMissingAndBasis(t *testing.T) {
 	}
 
 	// Mid-session the newest row is today's forming bar: delayed, not frozen.
-	intraday := BuildSectorSnapshot(sectorBars("2026-12-17", "2026-12-18"), time.Date(2026, 12, 18, 11, 0, 0, 0, ny))
+	intraday := BuildSectorSnapshot(sectorBars("2026-12-17", "2026-12-18"), time.Date(2026, 12, 18, 11, 0, 0, 0, ny), SectorsLatest)
 	if intraday.Sectors[0].Basis != "delayed" {
 		t.Fatalf("intraday basis = %q, want delayed", intraday.Sectors[0].Basis)
 	}
 	// A series that stops before the last completed session is flagged.
-	stale := BuildSectorSnapshot(sectorBars("2026-12-16", "2026-12-17"), afterClose)
+	stale := BuildSectorSnapshot(sectorBars("2026-12-16", "2026-12-17"), afterClose, SectorsLatest)
 	if len(stale.Warnings) != len(SectorETFs) || !strings.Contains(stale.Warnings[0], "早于最近收盘交易日 2026-12-18") {
 		t.Fatalf("stale warnings = %+v", stale.Warnings)
 	}
 }
 
 func TestBuildSectorSnapshotAllMissingOnEmptySource(t *testing.T) {
-	got := BuildSectorSnapshot(nil, time.Date(2026, 12, 18, 22, 0, 0, 0, intelshared.NY()))
+	got := BuildSectorSnapshot(nil, time.Date(2026, 12, 18, 22, 0, 0, 0, intelshared.NY()), SectorsLatest)
 	if got.Sectors == nil || len(got.Sectors) != 0 || len(got.Missing) != len(SectorETFs) {
 		t.Fatalf("empty source must list all 11 sectors as missing: %+v", got)
 	}
@@ -163,5 +163,38 @@ func TestViewCompositionsCarryIXICAndGold(t *testing.T) {
 	}
 	if ya := yahooAssets["GOLD"]; ya.symbol != "GC=F" {
 		t.Fatalf("GOLD maps to %q", ya.symbol)
+	}
+}
+
+// postclose mode: mid-session, today's forming bar must be ignored so the
+// sector card describes the same completed session as the rest of the brief.
+func TestBuildSectorSnapshotCompletedModeIgnoresFormingBar(t *testing.T) {
+	ny := intelshared.NY()
+	midSession := time.Date(2026, 12, 18, 11, 0, 0, 0, ny)
+	bars := sectorBars("2026-12-16", "2026-12-17", "2026-12-18")
+	got := BuildSectorSnapshot(bars, midSession, SectorsCompleted)
+	if len(got.Sectors) != len(SectorETFs) {
+		t.Fatalf("sectors = %+v missing = %+v", got.Sectors, got.Missing)
+	}
+	for _, q := range got.Sectors {
+		if q.SessionDate != "2026-12-17" || q.Basis != "frozen" {
+			t.Fatalf("%s: session %s basis %s, want the completed 2026-12-17 session, frozen", q.Symbol, q.SessionDate, q.Basis)
+		}
+	}
+	// XLK: closes are 100/101/102 for the three dates → 12-17 vs 12-16.
+	if got.Sectors[0].Price != 101 || got.Sectors[0].PrevClose != 100 {
+		t.Fatalf("XLK = %+v", got.Sectors[0])
+	}
+	if len(got.Warnings) != 0 {
+		t.Fatalf("warnings = %+v", got.Warnings)
+	}
+	// Same input in pulse mode keeps the live bar.
+	if live := BuildSectorSnapshot(bars, midSession, SectorsLatest); live.Sectors[0].SessionDate != "2026-12-18" || live.Sectors[0].Basis != "delayed" {
+		t.Fatalf("latest mode = %+v", live.Sectors[0])
+	}
+	// Only the forming bar plus one completed row → no previous close → missing.
+	thin := BuildSectorSnapshot(sectorBars("2026-12-17", "2026-12-18"), midSession, SectorsCompleted)
+	if len(thin.Sectors) != 0 || len(thin.Missing) != len(SectorETFs) {
+		t.Fatalf("thin = %+v", thin)
 	}
 }

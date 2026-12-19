@@ -32,9 +32,11 @@ above it.
 - `optix postclose --fresh-only` drops stale earnings reports;
   `earnings.upcoming_earnings[]` lists scheduled reports for the next 5 trading
   days (`--upcoming-days`), NYSE-calendar aware; earnings rows gain best-effort
-  `revenue_estimate` / `revenue_reported` (#222).
+  `revenue_estimate` / `revenue_reported` together with `revenue_currency` — the
+  issuer's reporting currency, which for ADRs is not USD (#222).
 - `optix postclose --with-pulse --with-sectors` aggregates a full close brief in
-  one command, and `--render-charts <dir>` writes `sectors_overview.png` and
+  one command (`pulse`, `sectors[]` + `sectors_missing[]` for the last completed
+  session), and `--render-charts <dir>` writes `sectors_overview.png` and
   `watchlist_movers.png` with the local Python's matplotlib (#222).
 
 ### Fixed
@@ -46,17 +48,28 @@ above it.
   5-minute bars only supply the after-hours price; when the daily series is
   unavailable the 5-minute fallback uses the corrected session boundary and is
   labeled `basis: "approx"` with a warning (#222).
-- Postclose movers now describe the last completed regular session; a run during
-  market hours no longer mixes the still-forming session into "close" figures,
-  and early-close days use the 13:00 ET boundary (#222).
+- Postclose movers, watchlist quotes and the postclose sector card describe the
+  last completed regular session; a run during market hours no longer mixes the
+  still-forming session into "close" figures, and early-close days use the
+  13:00 ET boundary (#222).
+- A failed 5-minute fetch no longer discards postclose data: official daily
+  closes are still reported and only the after-hours price is absent (#222).
 - `pulse` `change` / `change_pct` are now measured against the previous official
   regular-session close. They were measured against yfinance's
   `fast_info.previous_close`, which is the previous day's last extended-hours
   print for anything that trades outside regular hours — e.g. XLK showed +3.23%
-  against an official +1.69%, and gold futures −0.43% against −1.59% (#222).
+  against an official +1.69%, and gold futures −0.43% against −1.59%. The same
+  quote path feeds the premarket overnight chain and implied open, the event-day
+  repricing baseline and the shock regime sensors, so their change figures move
+  to the official reference too (#222).
 
 ### Changed
 
+- Postclose mover `volume` is now the session's official daily volume (regular
+  session); it used to be the sum of the 5-minute regular and after-hours bars.
+  `regular_pct` keeps its name and now equals `change_vs_prev_close_pct` (#222).
+- `--fresh-only` also removes stale earnings events from the postclose timeline,
+  which is built from the same reports (#222).
 - The NYSE holiday / early-close table moved from `internal/intel` to
   `internal/intelshared` (now with holiday names and next/previous trading-day
   helpers) so planes that cannot import `intel` share one calendar (#222).

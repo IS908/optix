@@ -25,9 +25,12 @@ type postcloseOutput struct {
 	// Pulse: postclose-view market pulse (--with-pulse). Same schema as
 	// `optix pulse --view postclose --format json`.
 	Pulse *intel.PulseDTO `json:"pulse,omitempty"`
-	// Sectors: 11 SPDR sector ETFs (--with-sectors). Self-contained card with
-	// its own missing[] / warnings[].
-	Sectors *marketdata.SectorSnapshot `json:"sectors,omitempty"`
+	// Sectors: 11 SPDR sector ETFs for the last completed session
+	// (--with-sectors) — the same array shape as pulse's sectors[]. ETFs that
+	// could not be priced are in SectorsMissing; sector warnings join Warnings.
+	// omitzero: absent when not requested, [] when requested but nothing priced.
+	Sectors        []marketdata.SectorQuote `json:"sectors,omitzero"`
+	SectorsMissing []string                 `json:"sectors_missing,omitempty"`
 	// Charts: PNGs written by --render-charts.
 	Charts *postclose.ChartsDTO `json:"charts,omitempty"`
 }
@@ -40,6 +43,27 @@ type postcloseFlags struct {
 	withPulse    bool
 	withSectors  bool
 	chartsDir    string
+}
+
+// normalize validates the flags and applies the implications between them.
+func (f *postcloseFlags) normalize() error {
+	if err := validateOutputFormat(f.format); err != nil {
+		return err
+	}
+	if f.upcomingDays < 0 || f.upcomingDays > postclose.MaxUpcomingDays {
+		return fmt.Errorf("invalid --upcoming-days %d: must be between 0 and %d (0 = default %d)",
+			f.upcomingDays, postclose.MaxUpcomingDays, postclose.DefaultUpcomingDays)
+	}
+	// Charts plot the sector and watchlist series, so asking for charts asks
+	// for that data too.
+	if f.chartsDir != "" {
+		f.allWatchlist, f.withSectors = true, true
+	}
+	return nil
+}
+
+func (f postcloseFlags) bundleOptions() postclose.BundleOptions {
+	return postclose.BundleOptions{AllWatchlist: f.allWatchlist, FreshOnly: f.freshOnly, UpcomingDays: f.upcomingDays}
 }
 
 func newPostcloseCmd() *cobra.Command {
@@ -72,16 +96,8 @@ uses the local Python's matplotlib).`,
   optix postclose --all-watchlist --with-pulse --with-sectors --format json
   optix postclose --render-charts ./charts --format json`,
 		RunE: func(_ *cobra.Command, _ []string) error {
-			if err := validateOutputFormat(f.format); err != nil {
+			if err := f.normalize(); err != nil {
 				return err
-			}
-			if f.upcomingDays < 0 {
-				return fmt.Errorf("invalid --upcoming-days %d: must be >= 0", f.upcomingDays)
-			}
-			// Charts plot the sector and watchlist series, so asking for charts
-			// asks for that data too.
-			if f.chartsDir != "" {
-				f.allWatchlist, f.withSectors = true, true
 			}
 			store, err := sqlite.New(dbPath)
 			if err != nil {
@@ -103,18 +119,17 @@ uses the local Python's matplotlib).`,
 			// round trips; run them side by side so the aggregated brief costs
 			// about as much wall-clock as the slowest one.
 			var (
-				wg        sync.WaitGroup
-				out       postcloseOutput
-				bundleErr error
-				pulseSnap *marketdata.PulseSnapshot
-				pulseErr  error
+				wg         sync.WaitGroup
+				out        postcloseOutput
+				bundleErr  error
+				pulseSnap  *marketdata.PulseSnapshot
+				pulseErr   error
+				sectorSnap marketdata.SectorSnapshot
 			)
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				out.BundleDTO, bundleErr = svc.BundleWith(ctx, watchlistSymbols(watchlist), postclose.BundleOptions{
-					AllWatchlist: f.allWatchlist, FreshOnly: f.freshOnly, UpcomingDays: f.upcomingDays,
-				})
+				out.BundleDTO, bundleErr = svc.BundleWith(ctx, watchlistSymbols(watchlist), f.bundleOptions())
 			}()
 			if f.withPulse {
 				wg.Add(1)
@@ -128,13 +143,24 @@ uses the local Python's matplotlib).`,
 				wg.Add(1)
 				go func() {
 					defer wg.Done()
-					snap := marketdata.FetchSectorSnapshot(ctx, pythonBin, now)
-					out.Sectors = &snap
+					// Completed-session mode: even when run mid-session the sector
+					// card describes the same finished session as the quotes.
+					sectorSnap = marketdata.FetchSectorSnapshot(ctx, pythonBin, now, marketdata.SectorsCompleted)
 				}()
 			}
 			wg.Wait()
 			if bundleErr != nil {
 				return cliExit(fmt.Errorf("postclose: %w", bundleErr), exitGenericErr)
+			}
+			// Everything below runs after the goroutines finished: merging into
+			// out.Warnings here (not inside them) keeps the writes race-free.
+			if f.withSectors {
+				out.Sectors = sectorSnap.Sectors
+				if out.Sectors == nil {
+					out.Sectors = []marketdata.SectorQuote{}
+				}
+				out.SectorsMissing = sectorSnap.Missing
+				out.Warnings = append(out.Warnings, sectorSnap.Warnings...)
 			}
 			if f.withPulse {
 				if pulseErr != nil || pulseSnap == nil {
@@ -147,11 +173,7 @@ uses the local Python's matplotlib).`,
 				}
 			}
 			if f.chartsDir != "" {
-				var sectors []marketdata.SectorQuote
-				if out.Sectors != nil {
-					sectors = out.Sectors.Sectors
-				}
-				charts := postclose.RenderCharts(ctx, pythonBin, f.chartsDir, out.Calendar.LastTradingDay, sectors, out.WatchlistQuotes)
+				charts := postclose.RenderCharts(ctx, pythonBin, f.chartsDir, out.Sectors, out.WatchlistQuotes)
 				out.Charts = &charts
 			}
 
@@ -166,10 +188,10 @@ uses the local Python's matplotlib).`,
 	}
 	cmd.Flags().StringVar(&f.format, "format", "text", "Output format: text | json")
 	cmd.Flags().BoolVar(&f.allWatchlist, "all-watchlist", false, "Add watchlist_quotes[]: every watchlist symbol with prev_close / regular_close / after_hours_price, explicit pct fields, vol_ratio and market/exchange/is_adr")
-	cmd.Flags().BoolVar(&f.freshOnly, "fresh-only", false, "Drop stale earnings reports (older than 14 days) from earnings.reports")
-	cmd.Flags().IntVar(&f.upcomingDays, "upcoming-days", 0, fmt.Sprintf("upcoming_earnings window in trading days (default %d)", postclose.DefaultUpcomingDays))
+	cmd.Flags().BoolVar(&f.freshOnly, "fresh-only", false, "Drop stale earnings reports (older than 14 days) from earnings.reports and from the timeline built on them")
+	cmd.Flags().IntVar(&f.upcomingDays, "upcoming-days", 0, fmt.Sprintf("upcoming_earnings window in trading days (default %d, max %d)", postclose.DefaultUpcomingDays, postclose.MaxUpcomingDays))
 	cmd.Flags().BoolVar(&f.withPulse, "with-pulse", false, "Add pulse: the postclose-view market pulse (indices incl. IXIC, VIX, 10Y, DXY, WTI, gold)")
-	cmd.Flags().BoolVar(&f.withSectors, "with-sectors", false, "Add sectors: the 11 SPDR sector ETFs with close and change vs previous close")
+	cmd.Flags().BoolVar(&f.withSectors, "with-sectors", false, "Add sectors[]: the 11 SPDR sector ETFs, last completed session close and change vs previous close (failures in sectors_missing[])")
 	cmd.Flags().StringVar(&f.chartsDir, "render-charts", "", "Write sectors_overview.png and watchlist_movers.png into this directory (local Python + matplotlib; implies --all-watchlist --with-sectors)")
 	return cmd
 }
@@ -195,7 +217,7 @@ func renderPostclose(b postcloseOutput, pulseSnap *marketdata.PulseSnapshot) {
 	}
 	if b.Sectors != nil {
 		fmt.Println()
-		renderSectorsText(*b.Sectors)
+		renderSectorsText(marketdata.SectorSnapshot{Sectors: b.Sectors, Missing: b.SectorsMissing})
 	}
 
 	fmt.Println("\n财报速递:")

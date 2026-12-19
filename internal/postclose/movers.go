@@ -20,6 +20,8 @@ const (
 	afterHoursWindow = 4 * time.Hour
 	// volRatioSessions：vol_ratio 基线 = 此前 20 个交易日的日均成交量。
 	volRatioSessions = 20
+
+	afterHoursAbsentWarning = ": 盘后 bar 缺席，使用常规收盘价"
 )
 
 func Universe(watchlist []string) (symbols []string, inWL map[string]bool) {
@@ -106,7 +108,7 @@ func BuildSessionQuotes(daily map[string][]marketdata.DailyBar, intraday map[str
 			m.CombinedPct = (price - m.PrevClose) / m.PrevClose * 100
 		} else {
 			m.CombinedPct = m.ChangeVsPrevClosePct
-			warnings = append(warnings, symbol+": 盘后 bar 缺席，使用常规收盘价")
+			warnings = append(warnings, symbol+afterHoursAbsentWarning)
 		}
 		m.Watchlist = watchlist[symbol]
 		out = append(out, m)
@@ -136,15 +138,15 @@ func quoteFromDaily(symbol string, rows []marketdata.DailyBar, lastCompleted str
 		Basis:                string(marketdata.BasisDelayed),
 		SessionDate:          last.Date,
 		PrevClose:            prev.Close,
-		RegularOpen:          last.Open,
 		RegularClose:         last.Close,
 		ChangeVsPrevClosePct: (last.Close - prev.Close) / prev.Close * 100,
 		Volume:               last.Volume,
 	}
 	m.RegularPct = m.ChangeVsPrevClosePct
 	if last.Open > 0 {
-		v := (last.Close - last.Open) / last.Open * 100
-		m.IntradayOpenToClosePct = &v
+		open := last.Open
+		v := (last.Close - open) / open * 100
+		m.RegularOpen, m.IntradayOpenToClosePct = &open, &v
 	}
 	m.VolRatio = volRatio(done)
 	return m, true
@@ -200,15 +202,15 @@ func quoteFromIntraday(symbol string, bars []model.OHLCV, lastCompleted string) 
 		Basis:                string(marketdata.BasisApprox),
 		SessionDate:          last.date,
 		PrevClose:            prev.close,
-		RegularOpen:          last.open,
 		RegularClose:         last.close,
 		ChangeVsPrevClosePct: (last.close - prev.close) / prev.close * 100,
 		Volume:               last.volume,
 	}
 	m.RegularPct = m.ChangeVsPrevClosePct
 	if last.open > 0 {
-		v := (last.close - last.open) / last.open * 100
-		m.IntradayOpenToClosePct = &v
+		open := last.open
+		v := (last.close - open) / open * 100
+		m.RegularOpen, m.IntradayOpenToClosePct = &open, &v
 	}
 	return m, true
 }

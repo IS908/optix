@@ -416,12 +416,14 @@ def _attach_revenue(ticker, rows: list, event_dates: list, now) -> None:
     yfinance exposes a revenue consensus only for the NEXT report and reported
     revenue only through the income statement, so a reported row never gets a
     revenue_estimate and an upcoming row never gets a revenue_reported. Each
-    lookup is skipped unless a row inside the window needs it.
+    lookup is skipped unless a row inside the window needs it. Every attached
+    figure also gets revenue_currency (the issuer's reporting currency).
     """
     upcoming = [i for i, r in enumerate(rows)
                 if r["eps_reported"] is None and now <= event_dates[i] <= now + _REVENUE_LOOKUP_WINDOW]
     reported = [i for i, r in enumerate(rows)
                 if r["eps_reported"] is not None and now - _REVENUE_LOOKUP_WINDOW <= event_dates[i] <= now]
+    attached = []
     if upcoming:
         est = _calendar_revenue_estimate(ticker)
         if est is not None:
@@ -431,6 +433,7 @@ def _attach_revenue(ticker, rows: list, event_dates: list, now) -> None:
                 # report when they are within a few days of each other.
                 if abs((event_dates[i].date() - cal_date).days) <= 3:
                     rows[i]["revenue_estimate"] = avg
+                    attached.append(i)
     if reported:
         revenues = _reported_revenues(ticker)
         for i in reported:
@@ -442,14 +445,31 @@ def _attach_revenue(ticker, rows: list, event_dates: list, now) -> None:
                 gap = (event_day - period_end).days
                 if 0 < gap <= 100:
                     rows[i]["revenue_reported"] = rev
+                    attached.append(i)
                     break
+    if attached:
+        # Revenue is in the issuer's REPORTING currency (TWD for TSM, KRW for SK
+        # hynix, CNY for BABA), not the USD the EPS and share price are quoted
+        # in. Label it, or a reader takes 1.7e12 TWD for dollars. None = Yahoo
+        # did not say; the Go side then labels it "unknown", never USD.
+        currency = _financial_currency(ticker)
+        for i in attached:
+            rows[i]["revenue_currency"] = currency
+
+
+def _financial_currency(ticker):
+    try:
+        value = (ticker.info or {}).get("financialCurrency")
+    except Exception:
+        return None
+    return value.strip().upper() if isinstance(value, str) and value.strip() else None
 
 
 def fetch_earnings_dates(symbols: list, limit: int = 12) -> dict:
     """Fetch yfinance earnings-date rows for symbols.
 
     Returns {sym: [{symbol,event_time,timing,eps_estimate,eps_reported,
-    eps_surprise_pct,revenue_estimate,revenue_reported}, ...]}.
+    eps_surprise_pct,revenue_estimate,revenue_reported,revenue_currency}, ...]}.
     Missing/unavailable symbols return an empty list. Revenue fields are
     best-effort (see _attach_revenue) and null when yfinance has no figure.
     """
@@ -478,6 +498,7 @@ def fetch_earnings_dates(symbols: list, limit: int = 12) -> dict:
                         "eps_surprise_pct": _optional_float(r.get("Surprise(%)")),
                         "revenue_estimate": None,
                         "revenue_reported": None,
+                        "revenue_currency": None,
                     })
                 try:
                     _attach_revenue(ticker, rows, event_dates, now)

@@ -35,28 +35,60 @@ type chartRow struct {
 }
 
 type chartPayload struct {
-	SessionDate string     `json:"session_date"`
-	Sectors     []chartRow `json:"sectors"`
-	Watchlist   []chartRow `json:"watchlist"`
+	// Each chart names the session ITS data describes; the two series are
+	// fetched separately and are never assumed to share a date.
+	SectorsSession   string     `json:"sectors_session"`
+	WatchlistSession string     `json:"watchlist_session"`
+	Sectors          []chartRow `json:"sectors"`
+	Watchlist        []chartRow `json:"watchlist"`
 }
 
 // buildChartPayload picks the single series each chart plots: change versus the
 // previous regular close, for the sector ETFs and for the watchlist.
-func buildChartPayload(sessionDate string, sectors []marketdata.SectorQuote, watchlist []WatchlistQuote) chartPayload {
-	p := chartPayload{SessionDate: sessionDate, Sectors: []chartRow{}, Watchlist: []chartRow{}}
+func buildChartPayload(sectors []marketdata.SectorQuote, watchlist []WatchlistQuote) chartPayload {
+	p := chartPayload{Sectors: []chartRow{}, Watchlist: []chartRow{}}
+	var sectorDates, watchlistDates []string
 	for _, s := range sectors {
 		p.Sectors = append(p.Sectors, chartRow{Symbol: s.Symbol, Name: s.Name, ChangePct: s.ChangePct})
+		sectorDates = append(sectorDates, s.SessionDate)
 	}
 	for _, q := range watchlist {
 		p.Watchlist = append(p.Watchlist, chartRow{Symbol: q.Symbol, ChangePct: q.ChangeVsPrevClosePct})
+		watchlistDates = append(watchlistDates, q.SessionDate)
 	}
+	p.SectorsSession, p.WatchlistSession = sessionLabel(sectorDates), sessionLabel(watchlistDates)
 	return p
+}
+
+// sessionLabel describes the session(s) behind a plotted series: the date when
+// every row agrees, otherwise an explicit "mixed" label — a chart must not put
+// one date on bars that come from different sessions.
+func sessionLabel(dates []string) string {
+	latest, mixed := "", false
+	for _, d := range dates {
+		if d == "" {
+			continue
+		}
+		if latest != "" && d != latest {
+			mixed = true
+		}
+		if d > latest {
+			latest = d
+		}
+	}
+	if latest == "" {
+		return "session date unknown"
+	}
+	if mixed {
+		return "mixed sessions, latest " + latest
+	}
+	return latest
 }
 
 // RenderCharts draws sectors_overview.png and watchlist_movers.png into outDir
 // with the local Python (matplotlib). It draws only the data it is handed — no
 // fetching — and never returns an error: problems land in ChartsDTO.Warnings.
-func RenderCharts(ctx context.Context, pythonBin, outDir, sessionDate string, sectors []marketdata.SectorQuote, watchlist []WatchlistQuote) ChartsDTO {
+func RenderCharts(ctx context.Context, pythonBin, outDir string, sectors []marketdata.SectorQuote, watchlist []WatchlistQuote) ChartsDTO {
 	out := ChartsDTO{OutputDir: outDir, Files: []string{}}
 	abs, err := filepath.Abs(outDir)
 	if err != nil {
@@ -67,7 +99,7 @@ func RenderCharts(ctx context.Context, pythonBin, outDir, sessionDate string, se
 	if pythonBin == "" {
 		pythonBin = "python3"
 	}
-	payload, err := json.Marshal(buildChartPayload(sessionDate, sectors, watchlist))
+	payload, err := json.Marshal(buildChartPayload(sectors, watchlist))
 	if err != nil {
 		out.Warnings = append(out.Warnings, "charts: "+err.Error())
 		return out

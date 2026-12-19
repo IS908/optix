@@ -3,6 +3,7 @@ package postclose
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -17,7 +18,8 @@ const (
 	marketDays    = 5
 	// DefaultUpcomingDays：upcoming_earnings 默认覆盖未来 5 个交易日。
 	DefaultUpcomingDays = 5
-	maxUpcomingDays     = 20
+	// MaxUpcomingDays：upcoming_earnings 窗口上限（取数只覆盖未来 30 自然日）。
+	MaxUpcomingDays = 20
 
 	earningsPastWindow   = 30 * 24 * time.Hour
 	earningsFutureWindow = 30 * 24 * time.Hour
@@ -122,8 +124,8 @@ func normalizeUpcomingDays(days int) int {
 	switch {
 	case days <= 0:
 		return DefaultUpcomingDays
-	case days > maxUpcomingDays:
-		return maxUpcomingDays
+	case days > MaxUpcomingDays:
+		return MaxUpcomingDays
 	default:
 		return days
 	}
@@ -138,9 +140,13 @@ type sessionSnapshot struct {
 }
 
 // snapshot fetches the 5m and daily series concurrently (two independent
-// yfinance subprocesses). The 5m series is required — without it there is no
-// after-hours price and no fallback close. A failed daily series only degrades
-// closes to the 5m approximation, with a warning.
+// yfinance subprocesses). Each one degrades on its own:
+//   - daily failed → closes fall back to the 5m approximation (basis approx);
+//   - 5m failed    → official closes survive, only the after-hours price is
+//     missing (after_hours_price null). Closes never depended on 5m bars, so
+//     losing them must not throw the daily series away.
+//
+// Only when both fail is there nothing to report (snap.err).
 func (s *Service) snapshot(ctx context.Context, symbols []string, inWL map[string]bool, now time.Time) sessionSnapshot {
 	var (
 		wg       sync.WaitGroup
@@ -159,20 +165,39 @@ func (s *Service) snapshot(ctx context.Context, symbols []string, inWL map[strin
 		daily, dailyErr = s.src.DailyBars(ctx, symbols)
 	}()
 	wg.Wait()
-	if barsErr != nil {
-		return sessionSnapshot{err: barsErr}
+	if barsErr != nil && dailyErr != nil {
+		return sessionSnapshot{err: fmt.Errorf("5m bars: %v; daily bars: %v", barsErr, dailyErr)}
 	}
 	var snap sessionSnapshot
+	// Guard the data, not just the error: a failed fetch must not leave a
+	// half-filled map behind for BuildSessionQuotes to trust.
 	if dailyErr != nil {
-		// Guard the data, not just the error: a failed fetch must not leave a
-		// half-filled map behind for BuildSessionQuotes to trust.
 		daily = nil
 		snap.warnings = append(snap.warnings, "movers: 官方日线获取失败，收盘价降级为 5m bar 推导: "+dailyErr.Error())
 	}
+	if barsErr != nil {
+		bars = nil
+		snap.warnings = append(snap.warnings, "movers: 5m bar 获取失败，盘后价缺席（收盘价仍取官方日线）: "+barsErr.Error())
+	}
 	quotes, warnings := BuildSessionQuotes(daily, bars, inWL, now)
 	snap.quotes = quotes
+	if barsErr != nil {
+		// One source-level warning already says after-hours is gone; do not
+		// repeat it once per symbol.
+		warnings = dropAfterHoursAbsentWarnings(warnings)
+	}
 	snap.warnings = append(snap.warnings, warnings...)
 	return snap
+}
+
+func dropAfterHoursAbsentWarnings(in []string) []string {
+	out := in[:0:0]
+	for _, w := range in {
+		if !strings.HasSuffix(w, afterHoursAbsentWarning) {
+			out = append(out, w)
+		}
+	}
+	return out
 }
 
 func (s *Service) Movers(ctx context.Context, watchlist []string) (MoversDTO, error) {
@@ -301,6 +326,9 @@ func (s *Service) BundleWith(ctx context.Context, watchlist []string, opts Bundl
 		ReadAcross: readAcross,
 		Movers:     movers,
 	}
+	if w := justClosedWarning(now); w != "" {
+		out.Warnings = append(out.Warnings, w)
+	}
 	if opts.AllWatchlist {
 		if metaErr != nil {
 			meta = nil
@@ -313,6 +341,23 @@ func (s *Service) BundleWith(ctx context.Context, watchlist []string, opts Bundl
 		}
 	}
 	return out, nil
+}
+
+// settleWindow：收盘钟响后这段时间内，日线的「收盘价」可能还是集合竞价前的最后
+// 成交、当日成交量也未含收盘竞价。未经实盘验证，属保守提示；16:30 对账检查点
+// 不受影响。
+const settleWindow = 15 * time.Minute
+
+func justClosedWarning(now time.Time) string {
+	if !intelshared.IsTradingDay(now) {
+		return ""
+	}
+	closeAt := intelshared.SessionClose(now)
+	if now.Before(closeAt) || !now.Before(closeAt.Add(settleWindow)) {
+		return ""
+	}
+	return fmt.Sprintf("收盘后 %d 分钟内：日线收盘价/成交量可能尚未包含收盘集合竞价，建议 %s ET 后重取",
+		int(settleWindow.Minutes()), closeAt.Add(settleWindow).In(nyLoc).Format("15:04"))
 }
 
 // watchlistOrder normalizes and de-duplicates the watchlist, keeping its order.

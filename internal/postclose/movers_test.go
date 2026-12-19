@@ -57,7 +57,7 @@ func TestBuildSessionQuotesUsesOfficialDailyCloses(t *testing.T) {
 	if m.Symbol != "MU" || !m.Watchlist || m.SessionDate != "2026-12-18" || m.Basis != "delayed" || m.Source != "yfinance" {
 		t.Fatalf("identity = %+v", m)
 	}
-	if m.PrevClose != 859.81 || m.RegularClose != 806.37 || m.RegularOpen != 797.88 || m.Volume != 69951600 {
+	if m.PrevClose != 859.81 || m.RegularClose != 806.37 || m.RegularOpen == nil || *m.RegularOpen != 797.88 || m.Volume != 69951600 {
 		t.Fatalf("prices = %+v", m)
 	}
 	// Official day change is -6.2153%. The pre-#222 code reported -2.72% here
@@ -290,4 +290,28 @@ func mustJSON(t *testing.T, v any) []byte {
 		t.Fatal(err)
 	}
 	return raw
+}
+
+// A session whose open the source did not report: regular_open and
+// intraday_open_to_close_pct are both null — never a 0 placeholder that reads
+// as "opened at zero".
+func TestBuildSessionQuotesMissingOpenIsNull(t *testing.T) {
+	now := time.Date(2026, 12, 18, 22, 30, 0, 0, nyLoc)
+	daily := map[string][]marketdata.DailyBar{"X": {
+		{Date: "2026-12-17", Open: 10, Close: 10, Volume: 1},
+		{Date: "2026-12-18", Close: 11, Volume: 1},
+	}}
+	got, _ := BuildSessionQuotes(daily, nil, nil, now)
+	if len(got) != 1 || got[0].RegularOpen != nil || got[0].IntradayOpenToClosePct != nil {
+		t.Fatalf("quotes = %+v", got)
+	}
+	var row map[string]any
+	if err := json.Unmarshal(mustJSON(t, got[0]), &row); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"regular_open", "intraday_open_to_close_pct"} {
+		if v, ok := row[key]; !ok || v != nil {
+			t.Fatalf("%s must be an explicit null, row = %+v", key, row)
+		}
+	}
 }

@@ -40,6 +40,7 @@ func BuildEarningsReports(raw map[string][]marketdata.EarningsEvent, now time.Ti
 				EPSSurprisePct:  r.EPSSurprisePct,
 				RevenueEstimate: r.RevenueEstimate,
 				RevenueReported: r.RevenueReported,
+				RevenueCurrency: revenueCurrency(r.RevenueCurrency, r.RevenueEstimate, r.RevenueReported),
 				SurpriseLabel:   surpriseLabel(r.EPSReported, r.EPSEstimate, r.EPSSurprisePct),
 				Stale:           r.EventTime.Before(staleBefore),
 			})
@@ -88,6 +89,7 @@ func BuildUpcomingEarnings(raw map[string][]marketdata.EarningsEvent, watchlist 
 				TradingDaysAway: tradingDaysBetween(today, r.EventTime),
 				EPSEstimate:     r.EPSEstimate,
 				RevenueEstimate: r.RevenueEstimate,
+				RevenueCurrency: revenueCurrency(r.RevenueCurrency, r.RevenueEstimate),
 				Watchlist:       watchlist[symbol],
 			})
 		}
@@ -101,14 +103,35 @@ func BuildUpcomingEarnings(raw map[string][]marketdata.EarningsEvent, watchlist 
 	return out
 }
 
-// tradingDaysBetween counts trading days d with today < d <= event's ET date.
+// revenueCurrency labels a revenue figure with the currency it is denominated
+// in. No figure → no label; a figure whose currency Yahoo did not report is
+// labeled "unknown" rather than left to be read as USD.
+func revenueCurrency(currency string, figures ...*float64) string {
+	for _, f := range figures {
+		if f != nil {
+			if c := strings.ToUpper(strings.TrimSpace(currency)); c != "" {
+				return c
+			}
+			return "unknown"
+		}
+	}
+	return ""
+}
+
+// tradingDaysBetween counts trading days d with today < d <= the event's
+// session day. An event dated on a non-trading day (weekend/holiday) belongs to
+// the next trading day after it, so it never reads as 0 = "later today".
 func tradingDaysBetween(today string, event time.Time) int {
-	eventDay := event.In(nyLoc).Format(dateLayout)
+	target := event.In(nyLoc)
+	if !intelshared.IsTradingDay(target) {
+		target = intelshared.NextTradingDay(target)
+	}
+	targetDay := target.Format(dateLayout)
 	n := 0
 	day, _ := time.ParseInLocation(dateLayout, today, nyLoc)
 	for i := 0; i < 60; i++ { // bounded: the window is at most 20 trading days
 		day = day.AddDate(0, 0, 1)
-		if day.Format(dateLayout) > eventDay {
+		if day.Format(dateLayout) > targetDay {
 			break
 		}
 		if intelshared.IsTradingDay(day) {

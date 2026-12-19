@@ -19,6 +19,7 @@ type fakeSource struct {
 	daily    map[string][]marketdata.DailyBar
 	meta     map[string]marketdata.SymbolMeta
 	err      error
+	barsErr  error
 	dailyErr error
 	metaErr  error
 }
@@ -33,6 +34,9 @@ func (f fakeSource) Earnings(context.Context, []string, int) (map[string][]marke
 func (f fakeSource) PostcloseBars(context.Context, []string, int) (map[string][]model.OHLCV, error) {
 	if f.err != nil {
 		return nil, f.err
+	}
+	if f.barsErr != nil {
+		return nil, f.barsErr
 	}
 	return f.bars, nil
 }
@@ -59,7 +63,13 @@ func (f fakeSource) SymbolMeta(context.Context, []string) (map[string]marketdata
 
 type countingSource struct {
 	fakeSource
-	barCalls int
+	barCalls   int
+	dailyCalls int
+}
+
+func (f *countingSource) DailyBars(ctx context.Context, symbols []string) (map[string][]marketdata.DailyBar, error) {
+	f.dailyCalls++
+	return f.fakeSource.DailyBars(ctx, symbols)
 }
 
 func (f *countingSource) Earnings(ctx context.Context, symbols []string, limit int) (map[string][]marketdata.EarningsEvent, error) {
@@ -184,8 +194,8 @@ func TestServiceTimelineReusesMoverFetchForReadAcross(t *testing.T) {
 	if len(got.Events) == 0 {
 		t.Fatalf("timeline = %+v", got)
 	}
-	if src.barCalls != 1 {
-		t.Fatalf("PostcloseBars calls = %d, want 1", src.barCalls)
+	if src.barCalls != 1 || src.dailyCalls != 1 {
+		t.Fatalf("PostcloseBars/DailyBars calls = %d/%d, want 1/1", src.barCalls, src.dailyCalls)
 	}
 }
 
@@ -220,8 +230,8 @@ func TestServiceBundleReusesMoverFetchForReadAcross(t *testing.T) {
 	if len(got.Timeline.Events) == 0 {
 		t.Fatalf("bundle timeline = %+v", got.Timeline)
 	}
-	if src.barCalls != 1 {
-		t.Fatalf("PostcloseBars calls = %d, want 1", src.barCalls)
+	if src.barCalls != 1 || src.dailyCalls != 1 {
+		t.Fatalf("PostcloseBars/DailyBars calls = %d/%d, want 1/1", src.barCalls, src.dailyCalls)
 	}
 }
 
@@ -472,5 +482,128 @@ func TestBundleAllWatchlistEmitsEmptyArrayWhenNothingPriced(t *testing.T) {
 	}
 	if miss, _ := top["watchlist_missing"].([]any); len(miss) != 1 || miss[0] != "NODATA" {
 		t.Fatalf("watchlist_missing = %v", top["watchlist_missing"])
+	}
+}
+
+// The 5m fetch failing (e.g. HTTP 429) must not discard official daily closes
+// that arrived fine: prices survive, only the after-hours price is absent.
+func TestSnapshotKeepsDailyClosesWhen5mFetchFails(t *testing.T) {
+	src := bundleFixture()
+	src.barsErr = errors.New("batch_bars: 429")
+	svc := NewService(src, testSectorMap(), "<test>")
+	svc.Now = fridayNight
+	got, _ := svc.BundleWith(context.Background(), []string{"MU", "SKHY"}, BundleOptions{AllWatchlist: true})
+	if len(got.WatchlistQuotes) != 2 || len(got.WatchlistMissing) != 0 {
+		t.Fatalf("quotes/missing = %+v / %+v", got.WatchlistQuotes, got.WatchlistMissing)
+	}
+	mu := got.WatchlistQuotes[0]
+	if mu.Basis != "delayed" || mu.PrevClose != 859.81 || mu.RegularClose != 806.37 || !near(mu.ChangeVsPrevClosePct, -6.2153) {
+		t.Fatalf("official closes must survive: %+v", mu)
+	}
+	if mu.AfterHoursPrice != nil || mu.CombinedPct != mu.ChangeVsPrevClosePct {
+		t.Fatalf("after-hours must be absent, not invented: %+v", mu)
+	}
+	if len(got.Movers.Losers) == 0 {
+		t.Fatalf("movers must still rank on official closes: %+v", got.Movers)
+	}
+	// One source-level warning, not one "盘后 bar 缺席" line per symbol.
+	var sourceLevel, perSymbol int
+	for _, w := range got.Movers.Warnings {
+		if strings.Contains(w, "429") {
+			sourceLevel++
+		}
+		if strings.HasSuffix(w, afterHoursAbsentWarning) {
+			perSymbol++
+		}
+	}
+	if sourceLevel != 1 || perSymbol != 0 {
+		t.Fatalf("warnings = %+v", got.Movers.Warnings)
+	}
+}
+
+func TestSnapshotErrorsOnlyWhenBothSeriesFail(t *testing.T) {
+	src := bundleFixture()
+	src.barsErr, src.dailyErr = errors.New("bars down"), errors.New("daily down")
+	svc := NewService(src, testSectorMap(), "<test>")
+	svc.Now = fridayNight
+	got, _ := svc.BundleWith(context.Background(), []string{"MU"}, BundleOptions{AllWatchlist: true})
+	if len(got.WatchlistQuotes) != 0 || len(got.WatchlistMissing) != 1 {
+		t.Fatalf("quotes/missing = %+v / %+v", got.WatchlistQuotes, got.WatchlistMissing)
+	}
+	joined := strings.Join(append(append([]string{}, got.Movers.Warnings...), got.Warnings...), "\n")
+	if !strings.Contains(joined, "bars down") || !strings.Contains(joined, "daily down") {
+		t.Fatalf("both failures must be reported: %q", joined)
+	}
+}
+
+// An event dated on a holiday/weekend belongs to the next trading day; it must
+// not read as trading_days_away 0 ("later today").
+func TestUpcomingEarningsOnNonTradingDayCountsToNextSession(t *testing.T) {
+	now := time.Date(2026, 12, 24, 14, 0, 0, 0, nyLoc) // Thu half day, after the 13:00 close
+	raw := map[string][]marketdata.EarningsEvent{"X": {
+		{Symbol: "X", EventTime: time.Date(2026, 12, 24, 16, 5, 0, 0, nyLoc)}, // later today
+		{Symbol: "X", EventTime: time.Date(2026, 12, 25, 8, 0, 0, 0, nyLoc)},  // Christmas (holiday)
+		{Symbol: "X", EventTime: time.Date(2026, 12, 26, 8, 0, 0, 0, nyLoc)},  // Saturday
+		{Symbol: "X", EventTime: time.Date(2026, 12, 28, 8, 0, 0, 0, nyLoc)},  // Monday
+	}}
+	up := BuildUpcomingEarnings(raw, nil, now, 5)
+	if len(up) != 4 {
+		t.Fatalf("upcoming = %+v", up)
+	}
+	want := []int{0, 1, 1, 1}
+	for i, u := range up {
+		if u.TradingDaysAway != want[i] {
+			t.Errorf("%s: trading_days_away = %d, want %d", u.EventDateET, u.TradingDaysAway, want[i])
+		}
+	}
+}
+
+// Revenue is in the issuer's reporting currency and must say so; a figure
+// without a known currency is "unknown", and no figure means no label.
+func TestEarningsRevenueCarriesCurrency(t *testing.T) {
+	now := fridayNight()
+	raw := map[string][]marketdata.EarningsEvent{
+		"SKHY": {{Symbol: "SKHY", EventTime: now.Add(-time.Hour), EPSEstimate: fptr(1), EPSReported: fptr(1.1), RevenueReported: fptr(1.3e14), RevenueCurrency: "krw"}},
+		"NOCC": {{Symbol: "NOCC", EventTime: now.Add(-2 * time.Hour), EPSEstimate: fptr(1), EPSReported: fptr(1.1), RevenueReported: fptr(5e9)}},
+		"NREV": {{Symbol: "NREV", EventTime: now.Add(-3 * time.Hour), EPSEstimate: fptr(1), EPSReported: fptr(1.1), RevenueCurrency: "USD"}},
+		"TSM":  {{Symbol: "TSM", EventTime: now.Add(72 * time.Hour), EPSEstimate: fptr(5.16), RevenueEstimate: fptr(1.71e12), RevenueCurrency: "TWD"}},
+	}
+	svc := NewService(fakeSource{earnings: raw}, testSectorMap(), "<test>")
+	svc.Now = func() time.Time { return now }
+	got, _ := svc.Earnings(context.Background(), nil)
+	by := map[string]EarningsReport{}
+	for _, r := range got.Reports {
+		by[r.Symbol] = r
+	}
+	if by["SKHY"].RevenueCurrency != "KRW" || by["NOCC"].RevenueCurrency != "unknown" || by["NREV"].RevenueCurrency != "" {
+		t.Fatalf("report currencies = %q / %q / %q", by["SKHY"].RevenueCurrency, by["NOCC"].RevenueCurrency, by["NREV"].RevenueCurrency)
+	}
+	if len(got.Upcoming) != 1 || got.Upcoming[0].RevenueCurrency != "TWD" {
+		t.Fatalf("upcoming = %+v", got.Upcoming)
+	}
+}
+
+func TestBundleWarnsInsideSettleWindow(t *testing.T) {
+	cases := []struct {
+		at   time.Time
+		want bool
+	}{
+		{time.Date(2026, 12, 18, 15, 59, 0, 0, nyLoc), false},
+		{time.Date(2026, 12, 18, 16, 0, 0, 0, nyLoc), true},
+		{time.Date(2026, 12, 18, 16, 14, 0, 0, nyLoc), true},
+		{time.Date(2026, 12, 18, 16, 15, 0, 0, nyLoc), false},
+		{time.Date(2026, 12, 24, 13, 5, 0, 0, nyLoc), true},  // half day closes at 13:00
+		{time.Date(2026, 12, 19, 16, 5, 0, 0, nyLoc), false}, // Saturday
+	}
+	for _, c := range cases {
+		if got := justClosedWarning(c.at) != ""; got != c.want {
+			t.Errorf("justClosedWarning(%s) present = %v, want %v", c.at.Format(time.RFC3339), got, c.want)
+		}
+	}
+	svc := NewService(bundleFixture(), testSectorMap(), "<test>")
+	svc.Now = func() time.Time { return time.Date(2026, 12, 18, 16, 5, 0, 0, nyLoc) }
+	got, _ := svc.Bundle(context.Background(), []string{"MU"})
+	if len(got.Warnings) != 1 || !strings.Contains(got.Warnings[0], "16:15") {
+		t.Fatalf("bundle warnings = %+v", got.Warnings)
 	}
 }

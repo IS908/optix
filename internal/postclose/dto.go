@@ -20,8 +20,13 @@ type EarningsReport struct {
 	// only once its quarterly income statement has caught up.
 	RevenueEstimate *float64 `json:"revenue_estimate,omitempty"`
 	RevenueReported *float64 `json:"revenue_reported,omitempty"`
-	SurpriseLabel   string   `json:"surprise_label"`
-	Stale           bool     `json:"stale"`
+	// RevenueCurrency is the ISSUER'S REPORTING currency the revenue figures are
+	// in — TWD for TSM, KRW for SK hynix, CNY for BABA — not the USD the EPS and
+	// the share price are quoted in. Present whenever a revenue figure is;
+	// "unknown" when Yahoo did not say (never assume USD).
+	RevenueCurrency string `json:"revenue_currency,omitempty"`
+	SurpriseLabel   string `json:"surprise_label"`
+	Stale           bool   `json:"stale"`
 }
 
 // UpcomingEarnings is a not-yet-reported earnings date inside the next few
@@ -36,11 +41,16 @@ type UpcomingEarnings struct {
 	// attaches to the date; "unknown" means Yahoo gave no usable hour).
 	Timing string `json:"timing"`
 	// TradingDaysAway counts trading days after today up to the event date:
-	// 0 = later today, 1 = the next trading day.
+	// 0 = later today, 1 = the next trading day. An event dated on a weekend or
+	// holiday counts as the next trading day after it (the first session that
+	// can react), so 0 always means "today, and today trades".
 	TradingDaysAway int      `json:"trading_days_away"`
 	EPSEstimate     *float64 `json:"eps_estimate,omitempty"`
 	RevenueEstimate *float64 `json:"revenue_estimate,omitempty"`
-	Watchlist       bool     `json:"watchlist"`
+	// RevenueCurrency: issuer reporting currency of revenue_estimate (see
+	// EarningsReport.RevenueCurrency).
+	RevenueCurrency string `json:"revenue_currency,omitempty"`
+	Watchlist       bool   `json:"watchlist"`
 }
 
 type EarningsDTO struct {
@@ -110,7 +120,9 @@ type Mover struct {
 	Basis       string  `json:"basis"`
 	SessionDate string  `json:"session_date"`
 	PrevClose   float64 `json:"prev_close"`
-	RegularOpen float64 `json:"regular_open"`
+	// RegularOpen is null when the source has no open for the session (then
+	// intraday_open_to_close_pct is null too) — never a 0 placeholder.
+	RegularOpen *float64 `json:"regular_open"`
 	// RegularClose is the official regular-session close of SessionDate.
 	RegularClose float64 `json:"regular_close"`
 	// AfterHoursPrice is the last after-hours print of SessionDate; null when

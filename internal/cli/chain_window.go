@@ -236,7 +236,7 @@ func buildChainView(chain *model.OptionChain, f chainFilter, spot spotRef) chain
 				if fellBack {
 					view.Warnings = append(view.Warnings, fmt.Sprintf(
 						"%s: no strike within the window; kept the nearest strike %g, which is outside [low, high]",
-						exp.Expiration, keep[0]))
+						dashed(exp.Expiration), keep[0]))
 				}
 			}
 			kept := make(map[float64]bool, len(keep))
@@ -361,7 +361,8 @@ func strikeWindowSummary(v chainView) string {
 		if w.Mode == chainModeAll {
 			return fmt.Sprintf("Strikes: all %d%s", total, side)
 		}
-		return fmt.Sprintf("Strikes: all %d%s — underlying price unavailable, strike window not applied", total, side)
+		// The reason is in view.Warnings, which the text view prints right below.
+		return fmt.Sprintf("Strikes: all %d%s — strike window not applied", total, side)
 	}
 	hint := "; --all-strikes for the full chain"
 	switch w.Mode {

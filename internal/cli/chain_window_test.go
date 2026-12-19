@@ -140,8 +140,8 @@ func TestBuildChainViewTightWindowKeepsNearestStrike(t *testing.T) {
 	}
 	// 100 and 97.5 are both outside 102.4 ±1% = [101.376, 103.424]: the reader
 	// must be told the strike shown is not inside the stated bounds.
-	if len(view.Warnings) != 2 || !strings.Contains(view.Warnings[0], "20270115") || !strings.Contains(view.Warnings[0], "nearest strike 100") ||
-		!strings.Contains(view.Warnings[1], "20270219") || !strings.Contains(view.Warnings[1], "97.5") {
+	if len(view.Warnings) != 2 || !strings.Contains(view.Warnings[0], "2027-01-15") || !strings.Contains(view.Warnings[0], "nearest strike 100") ||
+		!strings.Contains(view.Warnings[1], "2027-02-19") || !strings.Contains(view.Warnings[1], "97.5") {
 		t.Fatalf("warnings = %v", view.Warnings)
 	}
 }
@@ -380,7 +380,7 @@ func TestRenderOptionChainTextShowsTheWindow(t *testing.T) {
 		"Strikes: 3 each side of spot 102.00 (puts only) — 8 of 23 shown; --all-strikes for the full chain": buildChainView(windowChain(),
 			chainFilter{Mode: chainModeStrikes, PerSide: 3, Right: model.OptionTypePut}, spotRef{Price: 102}),
 		"Strikes: all 24": buildChainView(windowChain(), chainFilter{Mode: chainModeAll}, spotRef{Price: 100}),
-		"Strikes: all 24 — underlying price unavailable, strike window not applied": buildChainView(windowChain(),
+		"Strikes: all 24 — strike window not applied": buildChainView(windowChain(),
 			chainFilter{Mode: chainModeMoneyness, Pct: 15}, spotRef{}),
 	}
 	for want, view := range summaries {
@@ -594,8 +594,8 @@ func TestRenderOptionChainTextPrintsWarnings(t *testing.T) {
 	renderOptionChainText(&out, buildChainView(windowChain(), chainFilter{Mode: chainModeMoneyness, Pct: 1}, spotRef{Price: 102.4}), "")
 	got := out.String()
 	for _, want := range []string{
-		"Warning: 20270115: no strike within the window; kept the nearest strike 100, which is outside [low, high]",
-		"Warning: 20270219: no strike within the window; kept the nearest strike 97.5",
+		"Warning: 2027-01-15: no strike within the window; kept the nearest strike 100, which is outside [low, high]",
+		"Warning: 2027-02-19: no strike within the window; kept the nearest strike 97.5",
 	} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("text output missing %q:\n%s", want, got)
@@ -603,8 +603,8 @@ func TestRenderOptionChainTextPrintsWarnings(t *testing.T) {
 	}
 	out.Reset()
 	renderOptionChainText(&out, buildChainView(windowChain(), chainFilter{Mode: chainModeMoneyness, Pct: 15}, spotRef{}), "")
-	if !strings.Contains(out.String(), "Warning: underlying price unavailable") {
-		t.Fatalf("missing no-spot warning:\n%s", out.String())
+	if got := out.String(); strings.Count(got, "underlying price unavailable") != 1 || !strings.Contains(got, "Warning: underlying price unavailable") {
+		t.Fatalf("no-spot reason must appear exactly once:\n%s", got)
 	}
 	out.Reset()
 	renderOptionChainText(&out, buildChainView(windowChain(), chainFilter{Mode: chainModeMoneyness, Pct: 15}, spotRef{Price: 100}), "")

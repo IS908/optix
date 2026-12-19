@@ -132,7 +132,8 @@ previous finished session, sector card included.
   an error.
 - `revenue_estimate` / `revenue_reported` are best-effort and usually absent:
   yfinance only has a revenue consensus for the *next* report, and reported
-  revenue only after its quarterly income statement catches up.
+  revenue only after its quarterly income statement catches up. Absent means
+  "not available", never zero.
   **They are in `revenue_currency` — the issuer's reporting currency (TWD for
   TSM, KRW for SK hynix, CNY for BABA), not necessarily USD.** Always quote the
   currency; `"unknown"` means Yahoo did not say, so do not assume dollars.

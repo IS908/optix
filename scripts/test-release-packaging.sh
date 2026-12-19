@@ -210,8 +210,12 @@ test_installer_ships_skill_references() {
 
     # A bundle whose SKILL.md points to a file it does not ship is refused, and
     # the working install is left as it was.
+    # The refused bundles carry a SKILL.md that differs from the installed one,
+    # so "SKILL.md unchanged" below is a real check.
     local runtime_before
     runtime_before="$(readlink "$skill/.runtime")"
+    cp "$skill/SKILL.md" "$TMPDIR/ref-skill-installed.md"
+    printf '\nmarker: newer bundle\n' >> "$bundle/SKILL.md"
     mv "$bundle/references/market-intel.md" "$bundle/market-intel.md.aside"
     if HOME="$home" PATH="$fakebin:$PATH" "$bundle/install.sh" --agent generic >/dev/null 2>"$TMPDIR/ref-err.txt"; then
         fail "installer accepted a bundle missing a referenced file"
@@ -225,7 +229,9 @@ test_installer_ships_skill_references() {
     fi
     grep -q "references is missing" "$TMPDIR/ref-err.txt" ||
         fail "missing references/ was not the reason the install was refused"
-    cmp -s "$ROOT/skills/commands/optix/SKILL.md" "$skill/SKILL.md" || fail "a refused install changed SKILL.md"
+    cmp -s "$TMPDIR/ref-skill-installed.md" "$skill/SKILL.md" || fail "a refused install changed SKILL.md"
+    test ! -e "$skill/SKILL.md.next" && test ! -e "$skill/references.next" ||
+        fail "a refused install left staging files behind"
     test -f "$skill/references/market-intel.md" || fail "a refused install removed the installed references"
     [[ "$(readlink "$skill/.runtime")" == "$runtime_before" ]] || fail "a refused install switched the runtime"
 }

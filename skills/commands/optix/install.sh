@@ -261,12 +261,14 @@ install_canonical() {
     # than a new SKILL.md pointing at files that are not there. The directory is
     # replaced as a whole so a file removed in a newer version does not linger.
     rm -rf "$CANONICAL_DIR/references.next" "$CANONICAL_DIR/SKILL.md.next"
+    STAGED_SKILL=true
     cp -R "$SCRIPT_DIR/references" "$CANONICAL_DIR/references.next"
     cp "$SCRIPT_DIR/SKILL.md" "$CANONICAL_DIR/SKILL.md.next"
     rm -rf "$CANONICAL_DIR/references"
     mv "$CANONICAL_DIR/references.next" "$CANONICAL_DIR/references"
     echo "  ✓ references/ ($(ls "$CANONICAL_DIR/references" | wc -l | tr -d ' ') files)"
     mv -f "$CANONICAL_DIR/SKILL.md.next" "$CANONICAL_DIR/SKILL.md"
+    STAGED_SKILL=false
     echo "  ✓ SKILL.md"
 
     cp "$SCRIPT_DIR/skill-wrapper.sh" "$CANONICAL_DIR/bin/optix.sh"
@@ -399,7 +401,10 @@ mkdir "$LOCK_DIR" 2>/dev/null || { echo "ERROR: installation already in progress
 READY_RUNTIME=""
 ACTIVATED=false
 MOVED_LEGACY=""
+STAGED_SKILL=false
 cleanup_install() {
+    # Only this run's own staging files: the flag is set after the lock is held.
+    if [[ "$STAGED_SKILL" == true ]]; then rm -rf "$CANONICAL_DIR/references.next" "$CANONICAL_DIR/SKILL.md.next"; fi
     if [[ "$ACTIVATED" == false && -n "$MOVED_LEGACY" && ! -e "$CANONICAL_DIR/.runtime" && ! -L "$CANONICAL_DIR/.runtime" ]]; then
         mv "$MOVED_LEGACY" "$CANONICAL_DIR/.runtime" || echo "ERROR: restore legacy runtime manually from $MOVED_LEGACY" >&2
     fi

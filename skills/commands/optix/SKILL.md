@@ -21,7 +21,7 @@ point bundled with this skill. The blocks below omit that prefix. Replace
 - Add `--format json` (`portfolio …`: `--json -`) whenever the output will be
   parsed. In JSON mode diagnostics go to stderr.
 - The Python analysis engine starts and stops by itself (port 50053).
-- **If any command reports a legacy-data / database-path warning: never work
+- **If any command reports a legacy-data warning: never work
   around it by deleting the database.** Stop and read `references/setup.md`
   (`data status`, explicit `data migrate`). Agents and schedulers should pass
   an absolute `--db` / `OPTIX_DB_PATH`.

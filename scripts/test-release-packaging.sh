@@ -198,7 +198,7 @@ test_installer_ships_skill_references() {
         count=$((count + 1))
     done
     [[ "$count" -gt 0 ]] || fail "no reference files found in the source tree"
-    for linked in $(grep -o 'references/[a-z-]*\.md' "$skill/SKILL.md" | sort -u); do
+    for linked in $(grep -ho 'references/[A-Za-z0-9._/-]*\.md' "$skill/SKILL.md" "$skill"/references/*.md | sort -u); do
         test -f "$skill/$linked" || fail "SKILL.md points to missing $linked"
     done
 
@@ -213,14 +213,19 @@ test_installer_ships_skill_references() {
     local runtime_before
     runtime_before="$(readlink "$skill/.runtime")"
     mv "$bundle/references/market-intel.md" "$bundle/market-intel.md.aside"
-    if HOME="$home" PATH="$fakebin:$PATH" "$bundle/install.sh" --agent generic >/dev/null 2>&1; then
+    if HOME="$home" PATH="$fakebin:$PATH" "$bundle/install.sh" --agent generic >/dev/null 2>"$TMPDIR/ref-err.txt"; then
         fail "installer accepted a bundle missing a referenced file"
     fi
+    grep -q "points to references/market-intel.md" "$TMPDIR/ref-err.txt" ||
+        fail "missing referenced file was not the reason the install was refused"
     mv "$bundle/market-intel.md.aside" "$bundle/references/market-intel.md"
     mv "$bundle/references" "$bundle/references.aside"
-    if HOME="$home" PATH="$fakebin:$PATH" "$bundle/install.sh" --agent generic >/dev/null 2>&1; then
+    if HOME="$home" PATH="$fakebin:$PATH" "$bundle/install.sh" --agent generic >/dev/null 2>"$TMPDIR/ref-err.txt"; then
         fail "installer accepted a bundle without references/"
     fi
+    grep -q "references is missing" "$TMPDIR/ref-err.txt" ||
+        fail "missing references/ was not the reason the install was refused"
+    cmp -s "$ROOT/skills/commands/optix/SKILL.md" "$skill/SKILL.md" || fail "a refused install changed SKILL.md"
     test -f "$skill/references/market-intel.md" || fail "a refused install removed the installed references"
     [[ "$(readlink "$skill/.runtime")" == "$runtime_before" ]] || fail "a refused install switched the runtime"
 }

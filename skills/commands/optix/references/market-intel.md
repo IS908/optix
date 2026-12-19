@@ -5,13 +5,6 @@ Commands are run as `bash bin/optix.sh <command> …` (prefix omitted below).
 gRPC engine**: they use free delayed sources (yfinance, bundled in the skill
 venv) plus local SQLite. `shock` is IBKR-preferred but runs without it.
 
-Shared conventions:
-
-- Each asset/row carries a `basis` label (`delayed` / `approx` / `frozen`).
-- A failed asset is listed in `missing[]`; it does not fail the command.
-  Degraded data is flagged in `warnings[]`.
-- Absent or `null` means "not available", never zero.
-
 | Checkpoint (ET) | Read |
 |---|---|
 | 08:00 剧本 | `pulse --format json` (multi-asset board) + `premarket --format json` (four-card read) |
@@ -31,6 +24,9 @@ pulse [--view premarket|intraday|postclose|event|shock] [--with-sparkline] [--wi
   America/New_York). Off-hours (隔夜 / 周末 / NYSE 假日) map to `postclose` —
   the last session's frozen snapshot, using a built-in NYSE 2026–2028 calendar.
   `event` and `shock` are reached only with an explicit `--view`.
+- **Basis and failures**: each asset carries a `basis` label (`delayed` /
+  `approx` / `frozen`); failed assets appear in `missing[]` without failing the
+  command.
 - **Exit codes**: `0` success, even with warnings · `1` with `--strict` when
   there is no data · `3` SQLite error.
 - **Assets**: the cash-session views (`intraday` / `postclose`) carry the three
@@ -103,7 +99,7 @@ previous finished session, sector card included.
 - Within 15 minutes of the bell a top-level warning notes that the daily close
   may not include the closing auction yet; the 16:30 checkpoint is unaffected.
 
-**Percent fields — four different bases, do not mix them:**
+**Percent fields — three different bases, do not mix them:**
 
 | Field | Meaning |
 |---|---|

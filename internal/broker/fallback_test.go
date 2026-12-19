@@ -3,6 +3,7 @@ package broker
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -238,4 +239,111 @@ type fakeDepthBroker struct {
 func (f *fakeDepthBroker) GetMarketDepth(context.Context, string, int) (*model.MarketDepth, error) {
 	f.depthCalls++
 	return f.depth, nil
+}
+
+// probingBroker is a fakeBroker that also implements ReadinessProber.
+type probingBroker struct {
+	fakeBroker
+	probeErr   error
+	probeCalls int
+	// probeHook runs inside Probe, e.g. to cancel the caller's ctx.
+	probeHook func()
+}
+
+func (p *probingBroker) Probe(context.Context) error {
+	p.probeCalls++
+	if p.probeHook != nil {
+		p.probeHook()
+	}
+	return p.probeErr
+}
+
+// #226: a primary that connects but then answers nothing must not become the
+// active broker. The decision is still made once, at Connect time.
+func TestFallbackBroker_UnresponsivePrimaryFallsBack(t *testing.T) {
+	primary := &probingBroker{
+		fakeBroker: fakeBroker{name: "ibkr"},
+		probeErr:   fmt.Errorf("probe: %w", ErrUnresponsive),
+	}
+	fallback := &fakeBroker{name: "yfinance"}
+	fb := NewFallbackBroker(primary, fallback)
+
+	if err := fb.Connect(context.Background()); err != nil {
+		t.Fatalf("Connect = %v, want nil (fallback should take over)", err)
+	}
+	if primary.probeCalls != 1 {
+		t.Fatalf("probe calls = %d, want 1", primary.probeCalls)
+	}
+	if !fb.UsingFallback() || fb.SourceName() != "Yahoo Finance" {
+		t.Fatalf("UsingFallback=%v SourceName=%q, want the fallback", fb.UsingFallback(), fb.SourceName())
+	}
+	// The connected-but-silent primary must be released, or it keeps holding
+	// its clientID on the Gateway.
+	if primary.disconnectCalls == 0 || primary.connected {
+		t.Fatalf("primary not disconnected: calls=%d connected=%v", primary.disconnectCalls, primary.connected)
+	}
+	if fallback.connectCalls != 1 || !fb.IsConnected() {
+		t.Fatalf("fallback connectCalls=%d IsConnected=%v", fallback.connectCalls, fb.IsConnected())
+	}
+}
+
+func TestFallbackBroker_ResponsivePrimaryStaysActive(t *testing.T) {
+	primary := &probingBroker{fakeBroker: fakeBroker{name: "ibkr"}}
+	fallback := &fakeBroker{name: "yfinance"}
+	fb := NewFallbackBroker(primary, fallback)
+
+	if err := fb.Connect(context.Background()); err != nil {
+		t.Fatalf("Connect = %v", err)
+	}
+	if primary.probeCalls != 1 {
+		t.Fatalf("probe calls = %d, want 1", primary.probeCalls)
+	}
+	if fb.UsingFallback() || fb.SourceName() != "IBKR" {
+		t.Fatalf("UsingFallback=%v SourceName=%q, want the primary", fb.UsingFallback(), fb.SourceName())
+	}
+	if primary.disconnectCalls != 0 || fallback.connectCalls != 0 {
+		t.Fatalf("primary disconnects=%d fallback connects=%d, want 0/0", primary.disconnectCalls, fallback.connectCalls)
+	}
+}
+
+// A failed primary Connect is never probed.
+func TestFallbackBroker_ProbeSkippedWhenPrimaryConnectFails(t *testing.T) {
+	primary := &probingBroker{fakeBroker: fakeBroker{name: "ibkr", connectErr: errors.New("connection refused")}}
+	fb := NewFallbackBroker(primary, &fakeBroker{name: "yfinance"})
+
+	if err := fb.Connect(context.Background()); err != nil {
+		t.Fatalf("Connect = %v", err)
+	}
+	if primary.probeCalls != 0 {
+		t.Fatalf("probe calls = %d, want 0", primary.probeCalls)
+	}
+	if !fb.UsingFallback() {
+		t.Fatal("expected fallback")
+	}
+}
+
+// #41 still holds through the probe: a caller who cancels while the probe is
+// waiting gets the cancellation back, not a silent downgrade to delayed data.
+func TestFallbackBroker_CtxCancelDuringProbeIsNotAFallback(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	primary := &probingBroker{fakeBroker: fakeBroker{name: "ibkr"}}
+	primary.probeHook = cancel
+	primary.probeErr = context.Canceled
+	fallback := &fakeBroker{name: "yfinance"}
+	fb := NewFallbackBroker(primary, fallback)
+
+	err := fb.Connect(ctx)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Connect = %v, want context.Canceled", err)
+	}
+	if fallback.connectCalls != 0 {
+		t.Fatalf("fallback was connected after cancellation (%d calls)", fallback.connectCalls)
+	}
+	if primary.disconnectCalls == 0 {
+		t.Fatal("primary must be released when Connect gives up")
+	}
+	if fb.IsConnected() {
+		t.Fatal("broker reports connected after a cancelled Connect")
+	}
 }

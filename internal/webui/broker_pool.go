@@ -2,6 +2,7 @@ package webui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"sync"
@@ -118,6 +119,34 @@ func (c *pooledConn) sourceName() string {
 // sole ownership between acquire and release).
 func (c *pooledConn) isConnected() bool {
 	return c.b != nil && c.b.IsConnected()
+}
+
+// usableAfter reports whether the connection can go back into the pool as it
+// is after a request on it failed with err. Two failures leave the socket
+// open — isConnected() stays true — and still mean "do not hand this to the
+// next caller":
+//
+//   - broker.ErrUnresponsive: the broker itself gave up on a reply.
+//   - context.DeadlineExceeded: one of the server's own request budgets ran
+//     out first. The quote budget (10s) is shorter than the 15s a silent
+//     Gateway needs before it reports ErrUnresponsive, so on that path the
+//     deadline is the only sign there is.
+//
+// Such a slot is sent through reconnect, where FallbackBroker probes the
+// primary again. context.Canceled is the caller going away and says nothing
+// about the broker.
+//
+// A slot already on the fallback source is exempt from the deadline rule: a
+// reconnect cannot make a slow Yahoo faster, and it would redial IBKR on every
+// slow quote, bypassing the health checker's backoff for switching back (#226).
+func (c *pooledConn) usableAfter(err error) bool {
+	if errors.Is(err, broker.ErrUnresponsive) {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) && !isOnFallback(c) {
+		return false
+	}
+	return c.isConnected()
 }
 
 // brokerPool manages a bounded set of persistent IBKR broker connections for

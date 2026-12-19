@@ -3,6 +3,8 @@ package cli
 import (
 	"bytes"
 	"encoding/json"
+	"github.com/IS908/optix/pkg/model"
+	"strings"
 	"testing"
 	"time"
 
@@ -491,5 +493,20 @@ func TestAnalyzeOptionTypeLabel(t *testing.T) {
 	}
 	if got := analyzeOptionTypeLabel(marketdatav1.OptionType_OPTION_TYPE_CALL); got != "CALL" {
 		t.Fatalf("CALL label = %q, want CALL", got)
+	}
+}
+
+func TestUnattemptedWatchlistEntries(t *testing.T) {
+	got := unattemptedWatchlistEntries([]model.WatchlistItem{{Symbol: "nvda"}, {Symbol: "TSLA"}})
+	if len(got) != 2 || got[0].Symbol != "NVDA" || got[1].Symbol != "TSLA" {
+		t.Fatalf("entries = %+v, want NVDA and TSLA in order", got)
+	}
+	for _, e := range got {
+		if e.Analysis != nil || !strings.Contains(e.Error, "skipped") {
+			t.Fatalf("entry %+v must be an error entry marked skipped", e)
+		}
+	}
+	if got := unattemptedWatchlistEntries(nil); len(got) != 0 {
+		t.Fatalf("no remaining symbols must yield no entries, got %+v", got)
 	}
 }

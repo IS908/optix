@@ -486,6 +486,13 @@ type IbWrapper struct {
 	// Buffered 1 so ConnectionClosed() never blocks.
 	disconnectCh chan struct{}
 
+	// closed is closed (once) when ibapi reports the session ended, whether
+	// the peer dropped it or the client disconnected. Unlike disconnectCh,
+	// which one watcher consumes, any number of pending requests can select
+	// on it to stop waiting for a reply that can no longer arrive.
+	closed    chan struct{}
+	closeOnce sync.Once
+
 	// pingCh receives a signal on each CurrentTime() callback, used by Ping().
 	// Buffered 1 so the callback never blocks.
 	pingCh chan struct{}
@@ -505,6 +512,7 @@ func newIbWrapper() *IbWrapper {
 		nextValidID:     make(chan int64, 1),
 		connectErrors:   make(chan error, 1),
 		disconnectCh:    make(chan struct{}, 1),
+		closed:          make(chan struct{}),
 		pingCh:          make(chan struct{}, 1),
 	}
 }
@@ -606,16 +614,21 @@ func (w *IbWrapper) registerError(reqID int64) chan error {
 // this reqID's errCh instead of dropping them as informational noise (see
 // strictErrorCodes / Error).
 //
-// Used ONLY by GetOptionQuoteDetails (client.go). Fast-failing on a
-// contract-validation error like 200 ("no security definition") is that
-// command's literal purpose. Every other reqID-keyed request type —
-// GetQuote, GetMarketDepth, GetHistoricalBars, GetOptionChain,
-// fetchOIForContract, GetExecutions, getConID — must keep the pre-#193
-// tolerant behavior (sub-2000 codes silently dropped), since a review
-// follow-up found the unconditional whitelist broke GetMarketDepth's
-// documented partial-rows-on-timeout contract and GetQuote's
-// no-subscription history fallback. Those call sites continue to use plain
-// registerError.
+// Used by the requests whose only useful outcome on such an error is to
+// fail with it: GetOptionQuoteDetails (contract validation is that command's
+// purpose), and — since #226 — getConID, the option-parameter request in
+// GetOptionChain, getHistoricalBars and the readiness Probe. Those four wait
+// for one reply; with tolerant routing a 200 ("no security definition", i.e.
+// an unknown symbol) or a 162 (historical data service error) was dropped
+// and the caller sat out its whole reply window, then misreported a Gateway
+// that had answered as one that had not.
+//
+// The streaming, best-effort collectors — GetQuote's tick wait,
+// GetMarketDepth, fetchOIForContract, GetExecutions — keep the tolerant
+// behavior (sub-2000 codes silently dropped): a review follow-up to #193
+// found the unconditional whitelist broke GetMarketDepth's documented
+// partial-rows-on-timeout contract and GetQuote's no-subscription history
+// fallback. Those call sites continue to use plain registerError.
 func (w *IbWrapper) registerStrictError(reqID int64) chan error {
 	ch := make(chan error, 1)
 	w.mu.Lock()
@@ -650,7 +663,7 @@ func (w *IbWrapper) NextValidID(reqID int64) {
 }
 
 // UpdateMktDepth receives aggregated order-book rows.
-func (w *IbWrapper) UpdateMktDepth(reqID ibapi.TickerID, position int64, operation int64, side int64, price float64, size ibapi.Decimal) {
+func (w *IbWrapper) UpdateMktDepth(reqID int64, position int64, operation int64, side int64, price float64, size ibapi.Decimal) {
 	w.mu.Lock()
 	pd, ok := w.depth[reqID]
 	w.mu.Unlock()
@@ -662,7 +675,7 @@ func (w *IbWrapper) UpdateMktDepth(reqID ibapi.TickerID, position int64, operati
 
 // UpdateMktDepthL2 receives exchange/market-maker order-book rows. For M7's
 // liquidity state we only need normalized side/position/price/size levels.
-func (w *IbWrapper) UpdateMktDepthL2(reqID ibapi.TickerID, position int64, _ string, operation int64, side int64, price float64, size ibapi.Decimal, _ bool) {
+func (w *IbWrapper) UpdateMktDepthL2(reqID int64, position int64, _ string, operation int64, side int64, price float64, size ibapi.Decimal, _ bool) {
 	w.mu.Lock()
 	pd, ok := w.depth[reqID]
 	w.mu.Unlock()
@@ -673,7 +686,7 @@ func (w *IbWrapper) UpdateMktDepthL2(reqID ibapi.TickerID, position int64, _ str
 }
 
 // TickPrice is called for BID, ASK, LAST, CLOSE price ticks during a snapshot.
-func (w *IbWrapper) TickPrice(reqID ibapi.TickerID, tickType ibapi.TickType, price float64, _ ibapi.TickAttrib) {
+func (w *IbWrapper) TickPrice(reqID int64, tickType ibapi.TickType, price float64, _ ibapi.TickAttrib) {
 	w.mu.Lock()
 	pq, ok := w.quotes[reqID]
 	w.mu.Unlock()
@@ -697,7 +710,7 @@ func (w *IbWrapper) TickPrice(reqID ibapi.TickerID, tickType ibapi.TickType, pri
 // a call request or vice versa. We only accept the tick matching pq.right;
 // tick type 86 is already scoped to the specific contract requested, so it's
 // side-safe and always accepted (#193 finding 3).
-func (w *IbWrapper) TickSize(reqID ibapi.TickerID, tickType ibapi.TickType, size ibapi.Decimal) {
+func (w *IbWrapper) TickSize(reqID int64, tickType ibapi.TickType, size ibapi.Decimal) {
 	w.mu.Lock()
 	pq, qOK := w.quotes[reqID]
 	po, oiOK := w.oi[reqID]
@@ -759,7 +772,7 @@ func (w *IbWrapper) TickSize(reqID ibapi.TickerID, tickType ibapi.TickType, size
 // contract). OI enrichment keeps capturing only IV; single-contract quote
 // validation also captures IBKR's option computation fields.
 func (w *IbWrapper) TickOptionComputation(
-	reqID ibapi.TickerID, tickType ibapi.TickType, _ int64,
+	reqID int64, tickType ibapi.TickType, _ int64,
 	impliedVol, delta float64, optPrice float64, _ float64,
 	gamma float64, vega float64, theta float64, _ float64,
 ) {
@@ -931,6 +944,7 @@ func (w *IbWrapper) ExecDetailsEnd(reqID int64) {
 // (e.g., TWS restart, network failure). We forward the signal to Client so it
 // can mark the connection unhealthy immediately, before the next health check.
 func (w *IbWrapper) ConnectionClosed() {
+	w.closeOnce.Do(func() { close(w.closed) })
 	select {
 	case w.disconnectCh <- struct{}{}:
 	default: // already signaled; Client hasn't drained it yet
@@ -970,10 +984,9 @@ func (w *IbWrapper) sendConnectError(err error) {
 // GetQuote's no-subscription history fallback (a routed 354 hard-failed
 // instead of falling through to isNoSubscriptionErr's 10089/10090 history
 // path, unlike the adjacent 10167 tolerance below). Strict routing is now
-// opt-in per reqID; only GetOptionQuoteDetails registers strict, since
-// fast-failing on contract validation is that command's literal purpose.
-// Every other sub-2000 code, and every non-strict reqID, is still swallowed
-// exactly as it was pre-#193.
+// opt-in per reqID — see registerStrictError for which requests opt in and
+// why. Every other sub-2000 code, and every non-strict reqID, is still
+// swallowed exactly as it was pre-#193.
 //
 //   - 200 — "No security definition has been found for the request": the
 //     contract itself doesn't exist (bad strike/expiry/right). This is
@@ -1002,7 +1015,7 @@ var strictErrorCodes = map[int64]bool{
 
 // Error routes IB errors to the corresponding pending request's error channel,
 // or logs them as informational messages (errCode < 2000 are often warnings).
-func (w *IbWrapper) Error(reqID ibapi.TickerID, _ int64, errCode int64, errString string, _ string) {
+func (w *IbWrapper) Error(reqID int64, _ int64, errCode int64, errString string, _ string) {
 	ibErr := &ibAPIError{code: errCode, message: errString}
 	// SMART depth may include subscribed venues while other venues lack permission.
 	if errCode == 2152 {

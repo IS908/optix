@@ -31,7 +31,17 @@ runtime (Go binary + Python engine) in this order:
 ## IBKR connection
 
 - IBKR TWS/Gateway is **optional** for `quote` / `analyze` / `dashboard` /
-  `chain`: they fall back to delayed Yahoo Finance data when it is unreachable.
+  `chain`: they fall back to delayed Yahoo Finance data when it is unreachable —
+  or connected but silent: IB Gateway can accept connections while answering no
+  request (seen around its nightly reset). A readiness probe on connect catches
+  that after about 5s; stderr then says "connected but did not answer a
+  readiness probe". A Gateway that goes silent mid-command makes each pending
+  request fail with "connected but did not answer …" after its own window
+  (10s; 30s for historical bars; a quote can take 15s) — there is no switch to
+  Yahoo mid-command, and `analyze --watchlist` stops at the first such symbol.
+  An unknown symbol is a different case: IB rejects it with error 200, which
+  `chain` reports at once and `quote` / `analyze` after their 5s wait for a
+  live quote.
 - `positions`, `trades` and `option-quote` **require IBKR**: account data and
   single-contract quotes have no Yahoo fallback; the commands print a clear
   error and exit non-zero when TWS/Gateway is not running. `portfolio …` and

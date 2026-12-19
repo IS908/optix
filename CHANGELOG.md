@@ -12,6 +12,54 @@ above it.
 
 ## [Unreleased]
 
+### Fixed
+
+- Commands no longer hang when IB Gateway is reachable but not doing its job
+  (#226). Three states used to block `quote`, `chain`, `analyze` and others
+  indefinitely — processes were found still waiting days later:
+  - **Connected, handshake done, no request answered** (seen around the
+    Gateway's nightly reset). After connecting, the IBKR client now sends one
+    contract lookup as a readiness probe (5s). A silent Gateway is treated like
+    an unreachable one: commands with a Yahoo Finance fallback use it and say so
+    on stderr; account commands (`positions`, `trades`, …) fail with the
+    existing "requires IBKR" error. Measured cost against a healthy Gateway:
+    about 0.1s per command.
+  - **Socket accepted, API handshake never starts.** The handshake itself is
+    now bounded by the connect window instead of waiting for as long as the
+    peer keeps the socket open.
+  - **Healthy Gateway, unknown symbol.** IB answers with error 200, which was
+    dropped as informational, so `chain NOSUCH` never returned. Error replies
+    to a contract lookup, an option-parameter request or a historical-data
+    request (200, 162, 300, 321) are now returned as the error they are —
+    `chain` on an unknown symbol fails in under a second, `quote` after its
+    5s wait for a live quote.
+- Every wait on a single Gateway reply now has its own deadline — contract
+  lookup 10s, option parameters 10s, historical bars 30s (10s for the one-bar
+  fallback inside `GetQuote`), ping 10s — and gives up with
+  `broker.ErrUnresponsive`. A Gateway that goes silent *after* the probe
+  therefore produces an error, not a hang. There is deliberately no
+  mid-command switch to Yahoo in that case: one command never mixes sources
+  under one label. `analyze --watchlist` stops at the first symbol that
+  reports it instead of timing out on every remaining one (the summary line
+  says how many were not attempted; the JSON lists each as skipped), and the
+  web UI reconnects a pooled connection that reported it or that ran out the
+  server's own quote budget while still looking connected.
+- A request that is pending when the Gateway drops the connection now ends
+  at once with "connection … was lost" instead of waiting out its window.
+- `option-quote` and `max-pain --source ibkr` talk to IBKR without the
+  fallback wrapper and are not probed; against a silent Gateway they end with
+  their own errors (no usable price data after 5s; unresponsive after 10s).
+
+### Changed
+
+- `github.com/scmhub/ibapi` v0.10.44 → v0.10.53. The old version had a data
+  race between the library's own shutdown watcher and an explicit
+  `Disconnect()` — the sequence every command ends with. No wrong result was
+  ever traced to it, but the race detector reported it and it kept the
+  connect → probe → disconnect path from being tested end to end. The new
+  version serialises disconnects and adds the context-aware connect used
+  above.
+
 ## [0.17.2] - 2026-12-19
 
 ### Changed

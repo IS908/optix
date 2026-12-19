@@ -13,7 +13,13 @@ import (
 // in this instance's lifetime go through the fallback.
 //
 // This gives per-request fallback semantics: each caller creates a new
-// FallbackBroker, and the decision is made once at Connect() time.
+// FallbackBroker, and the decision is made once at Connect() time. "Fails"
+// includes a primary that connects but then answers nothing (#226): when the
+// primary implements ReadinessProber it is probed right after it connects,
+// and a silent primary is released in favour of the fallback. A primary that
+// goes silent later, after passing the probe, is NOT switched mid-session —
+// its requests return ErrUnresponsive, so one command never mixes sources
+// under a single source label.
 type FallbackBroker struct {
 	primary       Broker
 	fallback      Broker
@@ -35,6 +41,13 @@ func NewFallbackBroker(primary, fallback Broker) *FallbackBroker {
 func (fb *FallbackBroker) Connect(ctx context.Context) error {
 	err := fb.primary.Connect(ctx)
 	if err == nil {
+		// Connected is not the same as usable: IB Gateway can accept the
+		// socket and finish the handshake while answering no request at all.
+		if prober, ok := fb.primary.(ReadinessProber); ok {
+			err = prober.Probe(ctx)
+		}
+	}
+	if err == nil {
 		fb.active = fb.primary
 		fb.usingFallback = false
 		return nil
@@ -43,6 +56,8 @@ func (fb *FallbackBroker) Connect(ctx context.Context) error {
 	// Ensure any partial IBKR TCP connection is released before falling back.
 	// Connect() already calls Disconnect() internally on timeout/cancel, but we
 	// call it again here defensively in case the ibapi library left state behind.
+	// After a failed probe this is the only disconnect: the primary is fully
+	// connected and would otherwise keep holding its clientID on the Gateway.
 	_ = fb.primary.Disconnect()
 
 	// If the ctx was cancelled (user Ctrl-C, parent timeout fired), respect

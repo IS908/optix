@@ -43,7 +43,7 @@ func (s *Server) doFetchLiveAnalysis(ctx context.Context, symbol string) (*Analy
 
 	stockData, err := server.FetchSymbolData(ctx, symbol, svc)
 	if err != nil {
-		healthy = conn.isConnected()
+		healthy = conn.usableAfter(err)
 		return nil, fmt.Errorf("fetch market data: %w", err)
 	}
 

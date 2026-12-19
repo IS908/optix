@@ -84,6 +84,11 @@ func fetchSymbolDataInternal(
 			if errors.As(chainErr, &miss) {
 				return nil, chainErr
 			}
+			// A broker that stopped answering will not answer the plain chain
+			// request either: skip the retry and its second reply window.
+			if errors.Is(chainErr, broker.ErrUnresponsive) {
+				return nil, fmt.Errorf("get option chain for %s: %w", symbol, chainErr)
+			}
 			fmt.Fprintf(os.Stderr, "warning: OI fetch failed (%v) — using structure-only chain\n", chainErr)
 			chain, chainErr = svc.GetOptionChain(ctx, symbol, opts.Expiry)
 		}
@@ -95,6 +100,12 @@ func fetchSymbolDataInternal(
 		var miss *broker.ErrExpiryNotAvailable
 		if errors.As(chainErr, &miss) {
 			return nil, chainErr
+		}
+		// A broker that stopped answering is not "this symbol has no chain":
+		// callers stop using the connection on it, so it must not be degraded
+		// to an empty chain here (#226).
+		if errors.Is(chainErr, broker.ErrUnresponsive) {
+			return nil, fmt.Errorf("get option chain for %s: %w", symbol, chainErr)
 		}
 		chain = &model.OptionChain{Underlying: symbol}
 	}

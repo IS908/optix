@@ -12,6 +12,8 @@ above it.
 
 ## [Unreleased]
 
+## [0.17.3] - 2026-12-19
+
 ### Fixed
 
 - Commands no longer hang when IB Gateway is reachable but not doing its job
@@ -2182,7 +2184,8 @@ the IBKR connection-handling work from the preceding PRs.
   `~/.agents/skills/optix/` layout, dev/release modes, `OPTIX_HOME`
   override, and `--uninstall --purge`.
 
-[Unreleased]: https://github.com/IS908/optix/compare/v0.17.2...HEAD
+[Unreleased]: https://github.com/IS908/optix/compare/v0.17.3...HEAD
+[0.17.3]: https://github.com/IS908/optix/compare/v0.17.2...v0.17.3
 [0.17.2]: https://github.com/IS908/optix/compare/v0.17.1...v0.17.2
 [0.17.1]: https://github.com/IS908/optix/compare/v0.17.0...v0.17.1
 [0.17.0]: https://github.com/IS908/optix/compare/v0.16.1...v0.17.0

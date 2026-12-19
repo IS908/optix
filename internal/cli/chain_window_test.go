@@ -445,10 +445,14 @@ type fakeChainSource struct {
 	quoteHang  bool // block until the context is cancelled
 	quoteCalls atomic.Int32
 	quoteEnded atomic.Bool
+	// quoteEndedBeforeChainReturned: sampled just before GetOptionChain
+	// returns — true only if the quote ran while the chain was being fetched.
+	quoteEndedBeforeChainReturned atomic.Bool
 }
 
 func (f *fakeChainSource) GetOptionChain(context.Context, string, string) (*model.OptionChain, error) {
 	time.Sleep(f.chainDelay)
+	f.quoteEndedBeforeChainReturned.Store(f.quoteEnded.Load())
 	return f.chain, f.chainErr
 }
 
@@ -531,9 +535,80 @@ func TestFetchChainWithSpot(t *testing.T) {
 		if _, quote, _ := fetchChainWithSpot(ctx, src, "TEST", "", true, time.Second); quote == nil {
 			t.Fatal("quote missing")
 		}
-		// The quote finished while the chain was still being fetched.
-		if !src.quoteEnded.Load() {
+		// Sampled inside GetOptionChain: a serial implementation (quote started
+		// only after the chain returned) leaves this false.
+		if !src.quoteEndedBeforeChainReturned.Load() {
 			t.Fatal("quote did not run alongside the chain")
 		}
 	})
+	t.Run("chain slower than the spot timeout keeps a quote that already arrived", func(t *testing.T) {
+		// Both select cases are ready when the chain returns; the quote must
+		// win every time, not half the time.
+		for i := 0; i < 200; i++ {
+			src := &fakeChainSource{chain: chain, chainDelay: 3 * time.Millisecond, quote: &model.StockQuote{Last: 100}}
+			_, quote, err := fetchChainWithSpot(ctx, src, "TEST", "", true, time.Millisecond)
+			if err != nil || quote == nil || quote.Last != 100 {
+				t.Fatalf("run %d: quote = %v, err = %v", i, quote, err)
+			}
+		}
+	})
+}
+
+// A --strikes count near MaxInt must not overflow the slice bounds.
+func TestSelectStrikesHugePerSideDoesNotOverflow(t *testing.T) {
+	view := buildChainView(windowChain(), chainFilter{Mode: chainModeStrikes, PerSide: math.MaxInt}, spotRef{Price: 100})
+	if view.Counts[0] != (expiryStrikeCount{Total: 21, Returned: 21}) {
+		t.Fatalf("counts = %+v", view.Counts[0])
+	}
+}
+
+// A chain that reports a NaN/Inf underlying price: the quote's price replaces
+// it, so the JSON still encodes.
+func TestBuildChainViewReplacesNonFiniteChainPrice(t *testing.T) {
+	for _, bad := range []float64{math.NaN(), math.Inf(1)} {
+		chain := windowChain()
+		chain.UnderlyingPrice = bad
+		view := buildChainView(chain, chainFilter{Mode: chainModeMoneyness, Pct: 15}, chainSpot(chain, &model.StockQuote{Last: 100}))
+		if view.Chain.UnderlyingPrice != 100 || !view.Window.Applied {
+			t.Fatalf("price = %v window = %+v", view.Chain.UnderlyingPrice, view.Window)
+		}
+		var buf bytes.Buffer
+		if err := renderOptionChainJSON(&buf, view, ""); err != nil {
+			t.Fatalf("JSON render failed: %v", err)
+		}
+		// With no quote either, the price is reported as 0, never NaN.
+		bare := buildChainView(chain, chainFilter{Mode: chainModeAll}, chainSpot(chain, nil))
+		if bare.Chain.UnderlyingPrice != 0 {
+			t.Fatalf("bare price = %v", bare.Chain.UnderlyingPrice)
+		}
+		if err := renderOptionChainJSON(&buf, bare, ""); err != nil {
+			t.Fatalf("bare JSON render failed: %v", err)
+		}
+	}
+}
+
+// Text mode must show the same warnings as JSON: a strike listed outside the
+// printed bounds needs its explanation on screen.
+func TestRenderOptionChainTextPrintsWarnings(t *testing.T) {
+	var out bytes.Buffer
+	renderOptionChainText(&out, buildChainView(windowChain(), chainFilter{Mode: chainModeMoneyness, Pct: 1}, spotRef{Price: 102.4}), "")
+	got := out.String()
+	for _, want := range []string{
+		"Warning: 20270115: no strike within the window; kept the nearest strike 100, which is outside [low, high]",
+		"Warning: 20270219: no strike within the window; kept the nearest strike 97.5",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("text output missing %q:\n%s", want, got)
+		}
+	}
+	out.Reset()
+	renderOptionChainText(&out, buildChainView(windowChain(), chainFilter{Mode: chainModeMoneyness, Pct: 15}, spotRef{}), "")
+	if !strings.Contains(out.String(), "Warning: underlying price unavailable") {
+		t.Fatalf("missing no-spot warning:\n%s", out.String())
+	}
+	out.Reset()
+	renderOptionChainText(&out, buildChainView(windowChain(), chainFilter{Mode: chainModeMoneyness, Pct: 15}, spotRef{Price: 100}), "")
+	if strings.Contains(out.String(), "Warning:") {
+		t.Fatalf("clean run must print no warning:\n%s", out.String())
+	}
 }

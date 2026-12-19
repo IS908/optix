@@ -212,7 +212,12 @@ func buildChainView(chain *model.OptionChain, f chainFilter, spot spotRef) chain
 	if chain != nil {
 		*out = *chain
 		out.Expirations = make([]model.OptionChainExpiry, 0, len(chain.Expirations))
-		if out.UnderlyingPrice <= 0 && spot.Price > 0 {
+		// usablePrice, not "<= 0": a NaN/Inf chain price must be replaced too,
+		// or the JSON encoder rejects the whole document.
+		if !usablePrice(out.UnderlyingPrice) {
+			out.UnderlyingPrice = 0
+		}
+		if out.UnderlyingPrice == 0 && spot.Price > 0 {
 			out.UnderlyingPrice = spot.Price
 		}
 		for _, exp := range chain.Expirations {
@@ -300,7 +305,12 @@ func selectStrikes(strikes []float64, f chainFilter, spot float64) (keep []float
 	case chainModeStrikes:
 		// First index strictly above spot splits the list into ≤spot and >spot.
 		split := sort.Search(len(strikes), func(i int) bool { return strikes[i] > spot })
-		from, to := split-f.PerSide, split+f.PerSide
+		// Clamp before adding: a huge --strikes would overflow split+perSide.
+		perSide := f.PerSide
+		if perSide > len(strikes) {
+			perSide = len(strikes)
+		}
+		from, to := split-perSide, split+perSide
 		if from < 0 {
 			from = 0
 		}

@@ -79,6 +79,14 @@ func fetchChainWithSpot(ctx context.Context, src chainSource, symbol, expiry str
 	case q := <-spotCh:
 		return chain, q, nil
 	case <-spotCtx.Done():
+		// A chain slower than the spot timeout leaves BOTH cases ready, and
+		// select picks at random: a quote that already arrived must still win,
+		// not be thrown away by abandon().
+		select {
+		case q := <-spotCh:
+			return chain, q, nil
+		default:
+		}
 		abandon()
 		return chain, nil, nil
 	}
@@ -195,6 +203,9 @@ func renderOptionChainText(w io.Writer, view chainView, source string) {
 		return
 	}
 	fmt.Fprintln(w, strikeWindowSummary(view))
+	for _, warning := range view.Warnings {
+		fmt.Fprintf(w, "Warning: %s\n", warning)
+	}
 
 	for i, exp := range chain.Expirations {
 		if i > 0 {

@@ -111,8 +111,9 @@ The JSON always records what was done — check it before concluding a strike
 
 A strike outside the window is trimmed, not missing: re-run with a wider
 `--moneyness` or `--all-strikes`. The window is centred on the broker's quote:
-on IBKR that is the latest trade, including extended hours; on the Yahoo
-fallback it is the regular-market price. Trimming shortens the output only — the
+on IBKR that is the mark / latest price, including extended hours (the previous
+close when there is no live subscription); on the Yahoo fallback it is the
+regular-market price. `spot_basis` is `last` for all of these. Trimming shortens the output only — the
 whole chain is still fetched, and a window costs one extra quote fetched
 alongside it: about 5s on IBKR, about 0.5s on Yahoo. `--all-strikes` needs no
 quote and skips it.

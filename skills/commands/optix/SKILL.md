@@ -79,7 +79,44 @@ The Max Pain line always shows the expiry used (e.g. `(expiry 2026-05-20)`), so 
 bash bin/optix.sh chain <SYMBOL>
 bash bin/optix.sh chain <SYMBOL> --expiry 2026-05-22
 bash bin/optix.sh chain <SYMBOL> --expiry 2026-05-22 --format json
+# Sell-put screening: puts only, tighter window
+bash bin/optix.sh chain <SYMBOL> --expiry 2026-05-22 --right P --moneyness 10 --format json
+# N strikes each side of spot instead of a percentage
+bash bin/optix.sh chain <SYMBOL> --expiry 2026-05-22 --strikes 8 --format json
+# The full chain (rarely needed)
+bash bin/optix.sh chain <SYMBOL> --expiry 2026-05-22 --all-strikes --format json
 ```
+
+**The chain is trimmed by default** to strikes within ±15% of the underlying
+price — a full chain is hundreds of far-from-the-money strikes per expiry.
+Pick the window with ONE of `--moneyness <pct>` (default 15), `--strikes <N>`
+(the N strikes at or below spot plus the N above) or `--all-strikes`; combining
+them is an error. `--right P|C` keeps one side (the other is `[]`) and combines
+with any of them.
+
+The JSON always records what was done — check it before concluding a strike
+"does not exist":
+- `strike_window`: `mode` (`moneyness` / `strikes` / `all`), `applied`, `spot`
+  and `spot_basis` (`last` / `close` / `chain`), plus `pct` + `low` + `high`
+  (moneyness) or `strikes_per_side` (strikes), and `right` when one side was
+  requested.
+- `strikes_total` / `strikes_returned`: distinct strikes before and after the
+  window, at the top level (summed) and per expiration.
+- `warnings[]`: if the underlying price cannot be determined, the window is
+  **not applied** — every strike is returned, `strike_window.applied` is false
+  and `spot` is null. A window is never guessed. If an expiry has no strike
+  inside a moneyness window (very tight `--moneyness`, sparse chain, or spot
+  beyond the listed strikes), the single strike nearest spot is kept and a
+  warning names it — that strike is **outside** `low`–`high`.
+
+A strike outside the window is trimmed, not missing: re-run with a wider
+`--moneyness` or `--all-strikes`. The window is centred on the broker's quote:
+on IBKR that is the mark / latest price, including extended hours (the previous
+close when there is no live subscription); on the Yahoo fallback it is the
+regular-market price. `spot_basis` is `last` for all of these. Trimming shortens the output only — the
+whole chain is still fetched, and a window costs one extra quote fetched
+alongside it: about 5s on IBKR, about 0.5s on Yahoo. `--all-strikes` needs no
+quote and skips it.
 
 ### Validate one option contract quote with IBKR
 ```bash

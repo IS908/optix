@@ -119,7 +119,7 @@ func TestAgentJSONRenderOptionChainUsesStringOptionTypes(t *testing.T) {
 	}
 
 	var buf bytes.Buffer
-	if err := renderOptionChainJSON(&buf, chain, "ibkr"); err != nil {
+	if err := renderOptionChainJSON(&buf, buildChainView(chain, chainFilter{Mode: chainModeAll}, spotRef{}), "ibkr"); err != nil {
 		t.Fatalf("renderOptionChainJSON: %v", err)
 	}
 

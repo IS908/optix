@@ -79,17 +79,26 @@ func renderQuoteJSON(w io.Writer, q *model.StockQuote, source string) error {
 }
 
 type optionChainOutput struct {
-	Underlying      string                    `json:"underlying"`
-	UnderlyingPrice float64                   `json:"underlying_price"`
-	Source          string                    `json:"source,omitempty"`
+	Underlying      string  `json:"underlying"`
+	UnderlyingPrice float64 `json:"underlying_price"`
+	Source          string  `json:"source,omitempty"`
+	// StrikeWindow says how strikes were limited (see strikeWindowOutput);
+	// StrikesTotal / StrikesReturned are distinct strikes summed over the
+	// expirations, before and after the window. Equal when nothing was trimmed.
+	StrikeWindow    strikeWindowOutput        `json:"strike_window"`
+	StrikesTotal    int                       `json:"strikes_total"`
+	StrikesReturned int                       `json:"strikes_returned"`
 	Expirations     []optionChainExpiryOutput `json:"expirations"`
+	Warnings        []string                  `json:"warnings"`
 }
 
 type optionChainExpiryOutput struct {
-	Expiration   string              `json:"expiration"`
-	DaysToExpiry int                 `json:"days_to_expiry"`
-	Calls        []optionQuoteOutput `json:"calls"`
-	Puts         []optionQuoteOutput `json:"puts"`
+	Expiration      string              `json:"expiration"`
+	DaysToExpiry    int                 `json:"days_to_expiry"`
+	StrikesTotal    int                 `json:"strikes_total"`
+	StrikesReturned int                 `json:"strikes_returned"`
+	Calls           []optionQuoteOutput `json:"calls"`
+	Puts            []optionQuoteOutput `json:"puts"`
 }
 
 type optionQuoteOutput struct {
@@ -122,19 +131,31 @@ type greeksOutput struct {
 	Rho   float64 `json:"rho"`
 }
 
-func renderOptionChainJSON(w io.Writer, chain *model.OptionChain, source string) error {
+func renderOptionChainJSON(w io.Writer, view chainView, source string) error {
+	chain := view.Chain
+	total, returned := view.totals()
 	out := optionChainOutput{
 		Underlying:      chain.Underlying,
 		UnderlyingPrice: chain.UnderlyingPrice,
 		Source:          source,
+		StrikeWindow:    view.Window,
+		StrikesTotal:    total,
+		StrikesReturned: returned,
 		Expirations:     make([]optionChainExpiryOutput, 0, len(chain.Expirations)),
+		Warnings:        view.Warnings,
 	}
-	for _, exp := range chain.Expirations {
+	if out.Warnings == nil {
+		out.Warnings = []string{}
+	}
+	for i, exp := range chain.Expirations {
 		item := optionChainExpiryOutput{
 			Expiration:   exp.Expiration,
 			DaysToExpiry: exp.DaysToExpiry,
 			Calls:        optionQuotesOutput(exp.Calls),
 			Puts:         optionQuotesOutput(exp.Puts),
+		}
+		if i < len(view.Counts) {
+			item.StrikesTotal, item.StrikesReturned = view.Counts[i].Total, view.Counts[i].Returned
 		}
 		out.Expirations = append(out.Expirations, item)
 	}

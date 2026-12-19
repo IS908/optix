@@ -193,6 +193,7 @@ make clean  # Removes bin/ and data/optix.db
 - `root.go`: Shared flags (`--db`, `--ib-host`, `--ib-port`)
 - `server.go`: Web UI launch command (also wires the `/api/intel/*` handlers + `/intel/` SPA)
 - `quote.go`, `chain.go`, `option_quote.go`, `analyze.go`, `dashboard.go`, `watch.go`, `positions.go`, `trades.go`, `journal.go`, `scan_journal.go`, `maxpain.go`, `portfolio.go`, `greeks.go`, `stress.go`, `stress_beta.go`, `pulse.go`, `intel.go`, `premarket.go`, `postclose.go`, `event.go`, `shock.go`: CLI subcommands
+- `chain_window.go`: `optix chain` strike trimming (default ±15% of spot; `--moneyness` / `--strikes` / `--all-strikes` / `--right`). It lives at the CLI layer on purpose — `broker.GetOptionChain` keeps returning full chains for its other callers (portfolio Greeks, shock stress metrics, the gRPC market-data service)
 
 ### Python Structure (`python/src/optix_engine/`)
 

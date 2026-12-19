@@ -134,9 +134,16 @@ func (c *pooledConn) isConnected() bool {
 //
 // Such a slot is sent through reconnect, where FallbackBroker probes the
 // primary again. context.Canceled is the caller going away and says nothing
-// about the broker (#226).
+// about the broker.
+//
+// A slot already on the fallback source is exempt from the deadline rule: a
+// reconnect cannot make a slow Yahoo faster, and it would redial IBKR on every
+// slow quote, bypassing the health checker's backoff for switching back (#226).
 func (c *pooledConn) usableAfter(err error) bool {
-	if errors.Is(err, broker.ErrUnresponsive) || errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, broker.ErrUnresponsive) {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) && !isOnFallback(c) {
 		return false
 	}
 	return c.isConnected()

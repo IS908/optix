@@ -201,3 +201,34 @@ func TestFetchSymbolDataOptPropagatesUnresponsiveChain(t *testing.T) {
 		t.Fatal("expected symbol data with an empty chain")
 	}
 }
+
+// With --with-oi the OI request fails first. An unresponsive broker must end
+// the fetch there, not after a second reply window on the plain chain request.
+func TestFetchSymbolDataOptDoesNotRetryChainOnUnresponsiveBroker(t *testing.T) {
+	store, err := sqlite.New(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer store.Close()
+
+	plainCalls := 0
+	fake := &fakeOIBroker{
+		bars: makeBars(30),
+		onGetOptionChainWithOI: func(_ context.Context, symbol, _ string) (*model.OptionChain, error) {
+			return nil, fmt.Errorf("GetOptionChainWithOI %s: %w", symbol, broker.ErrUnresponsive)
+		},
+		onGetOptionChain: func(_ context.Context, symbol, _ string) (*model.OptionChain, error) {
+			plainCalls++
+			return &model.OptionChain{Underlying: symbol}, nil
+		},
+	}
+	svc := NewMarketDataService(fake, store)
+
+	_, err = FetchSymbolDataOpt(context.Background(), "GOOGL", svc, FetchOptions{WithOI: true})
+	if !errors.Is(err, broker.ErrUnresponsive) {
+		t.Fatalf("err = %v, want broker.ErrUnresponsive", err)
+	}
+	if plainCalls != 0 {
+		t.Fatalf("plain chain request sent %d time(s) to a broker that had just stopped answering", plainCalls)
+	}
+}

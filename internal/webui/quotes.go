@@ -204,7 +204,13 @@ func (s *Server) doFetchQuickQuotes(ctx context.Context) (*QuoteTickerResponse, 
 		wg.Add(1)
 		go func(idx int, sym string) {
 			defer wg.Done()
-			sem <- struct{}{}
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				// The batch budget ran out before this symbol's turn.
+				results <- result{idx: idx}
+				return
+			}
 			defer func() { <-sem }()
 
 			symCtx, symCancel := context.WithTimeout(ctx, quoteFetchTimeout)
@@ -212,7 +218,15 @@ func (s *Server) doFetchQuickQuotes(ctx context.Context) (*QuoteTickerResponse, 
 
 			q, qErr := svc.GetQuote(symCtx, sym)
 			if qErr != nil {
-				results <- result{idx: idx, ok: false, err: qErr}
+				r := result{idx: idx}
+				// Only a symbol that failed inside its own budget says anything
+				// about the connection. Once the batch budget is spent — a long
+				// watchlist on a healthy broker — the remaining symbols fail on
+				// the batch deadline, and that must not cost a reconnect.
+				if ctx.Err() == nil {
+					r.err = qErr
+				}
+				results <- r
 				return
 			}
 			results <- result{
@@ -234,7 +248,7 @@ func (s *Server) doFetchQuickQuotes(ctx context.Context) (*QuoteTickerResponse, 
 			continue
 		}
 		// One symbol stalling is enough: the connection is shared.
-		if !conn.usableAfter(r.err) {
+		if r.err != nil && !conn.usableAfter(r.err) {
 			healthy = false
 		}
 	}

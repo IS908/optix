@@ -882,6 +882,72 @@ func TestPooledConnUsableAfter(t *testing.T) {
 	}
 }
 
+// onFallbackBroker reports that it is serving from the fallback source.
+type onFallbackBroker struct{ mockBroker }
+
+func (b *onFallbackBroker) UsingFallback() bool { return true }
+
+// A slow quote on a slot that is already on Yahoo must not redial IBKR:
+// switching back is the health checker's job, with its backoff.
+func TestPooledConnUsableAfterOnFallbackSlot(t *testing.T) {
+	slot := &pooledConn{b: &onFallbackBroker{mockBroker{connected: true}}}
+	if !slot.usableAfter(fmt.Errorf("get quote AAPL: %w", context.DeadlineExceeded)) {
+		t.Error("a deadline on a fallback slot must not trigger a reconnect")
+	}
+	if slot.usableAfter(fmt.Errorf("get quote AAPL: %w", broker.ErrUnresponsive)) {
+		t.Error("ErrUnresponsive always means reconnect")
+	}
+}
+
+// slowBroker answers every quote, slowly — a healthy broker, not a stalled one.
+type slowBroker struct {
+	quoteMockBroker
+	delay time.Duration
+}
+
+func (b *slowBroker) GetQuote(ctx context.Context, sym string) (*model.StockQuote, error) {
+	select {
+	case <-time.After(b.delay):
+		return b.quoteMockBroker.GetQuote(ctx, sym)
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// A watchlist too long for the batch budget on a healthy broker: the symbols
+// that did not fit fail on the batch deadline, and that is not the broker's
+// fault — the slot must stay in the pool as it is.
+func TestLongWatchlistOnHealthyBrokerDoesNotReconnect(t *testing.T) {
+	var connects int32
+	s := newTestServer(t)
+	s.brokerPool.close()
+	s.brokerPool = newBrokerPool(1, func(_ context.Context, _ int64) (broker.Broker, error) {
+		atomic.AddInt32(&connects, 1)
+		return &slowBroker{quoteMockBroker: quoteMockBroker{mockBroker: mockBroker{connected: true}}, delay: 60 * time.Millisecond}, nil
+	})
+	t.Cleanup(s.brokerPool.close)
+	symbols := make([]string, 20)
+	for i := range symbols {
+		symbols[i] = fmt.Sprintf("SYM%02d", i)
+	}
+	addWatchlistSymbols(t, s, symbols...)
+
+	// 20 symbols, 5 at a time, 60ms each = 240ms of work in a 150ms budget.
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	resp, err := s.doFetchQuickQuotes(ctx)
+	if err != nil {
+		t.Fatalf("doFetchQuickQuotes: %v", err)
+	}
+	if n := len(resp.Quotes); n == 0 || n == len(symbols) {
+		t.Fatalf("got %d of %d quotes; the test needs the budget to run out part-way", n, len(symbols))
+	}
+	time.Sleep(300 * time.Millisecond) // an (unwanted) async reconnect would land by now
+	if n := atomic.LoadInt32(&connects); n != 1 {
+		t.Fatalf("broker created %d times: a healthy slot was reconnected because the batch budget ran out", n)
+	}
+}
+
 // stallingBroker never answers a quote: it waits for the caller's ctx, as a
 // Gateway that is connected but silent does from the pool's point of view.
 type stallingBroker struct {

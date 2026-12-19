@@ -966,3 +966,16 @@ func TestOptionSpotUsesFallbackWhilePrimaryStalls(t *testing.T) {
 		t.Fatalf("spot=%+v source=%s", q, source)
 	}
 }
+
+// The transport handshake and the wait for NextValidID share one window
+// (#226). When the transport used all of it, a NextValidID that has already
+// arrived must still win over the expired timer, every time.
+func TestAwaitHandshakeLockedPrefersArrivedNextValidIDOverExpiredWindow(t *testing.T) {
+	for i := 0; i < 500; i++ {
+		c := newHandshakeTestClient(4)
+		c.wrapper.NextValidID(7)
+		if err := c.awaitHandshakeLocked(context.Background(), 4, 0); err != nil {
+			t.Fatalf("round %d: awaitHandshakeLocked with an arrived NextValidID and no window left: %v", i, err)
+		}
+	}
+}

@@ -284,6 +284,7 @@ func runWatchlistAnalysis(ctx context.Context, forecastDays int32, capital float
 	var successes int
 	var firstFetchErr error
 	var firstAnalyzeErr error
+	skipped := 0
 	entries := make([]analyzeWatchlistEntry, 0, len(items))
 	for i, item := range items {
 		sym := strings.ToUpper(item.Symbol)
@@ -301,6 +302,7 @@ func runWatchlistAnalysis(ctx context.Context, forecastDays int32, capital float
 				// would wait out the same reply windows, so stop instead of
 				// spending the rest of the watchlist on timeouts (#226).
 				rest := items[i+1:]
+				skipped = len(rest)
 				fmt.Fprintf(logw, "\n⚠️  IBKR stopped answering requests; skipping the remaining %d symbol(s)\n", len(rest))
 				entries = append(entries, unattemptedWatchlistEntries(rest)...)
 				break
@@ -356,6 +358,11 @@ func runWatchlistAnalysis(ctx context.Context, forecastDays int32, capital float
 		return err
 	}
 
+	if skipped > 0 {
+		fmt.Fprintf(logw, "\n⚠️  Watchlist analysis stopped early: %d of %d symbols analyzed, %d not attempted (IBKR stopped answering)\n",
+			successes, len(items), skipped)
+		return nil
+	}
 	fmt.Fprintf(logw, "\n✅ Watchlist analysis complete (%d symbols)\n", len(items))
 	return nil
 }

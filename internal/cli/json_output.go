@@ -563,7 +563,10 @@ type analyzeWatchlistOutput struct {
 
 // analyzeWatchlistEntry is a single --watchlist result: either a populated
 // Analysis on success, or an Error on a per-symbol fetch/analyze failure.
-// A per-symbol failure never aborts the batch — see runWatchlistAnalysis.
+// A per-symbol failure does not abort the batch, with one exception: when the
+// broker stops answering (broker.ErrUnresponsive) the run stops and every
+// symbol not yet attempted gets an Error entry saying it was skipped — see
+// runWatchlistAnalysis.
 type analyzeWatchlistEntry struct {
 	Symbol   string         `json:"symbol"`
 	Error    string         `json:"error,omitempty"`

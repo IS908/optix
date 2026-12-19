@@ -96,6 +96,12 @@ func fetchSymbolDataInternal(
 		if errors.As(chainErr, &miss) {
 			return nil, chainErr
 		}
+		// A broker that stopped answering is not "this symbol has no chain":
+		// callers stop using the connection on it, so it must not be degraded
+		// to an empty chain here (#226).
+		if errors.Is(chainErr, broker.ErrUnresponsive) {
+			return nil, fmt.Errorf("get option chain for %s: %w", symbol, chainErr)
+		}
 		chain = &model.OptionChain{Underlying: symbol}
 	}
 

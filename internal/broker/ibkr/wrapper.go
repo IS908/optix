@@ -486,6 +486,13 @@ type IbWrapper struct {
 	// Buffered 1 so ConnectionClosed() never blocks.
 	disconnectCh chan struct{}
 
+	// closed is closed (once) when ibapi reports the session ended, whether
+	// the peer dropped it or the client disconnected. Unlike disconnectCh,
+	// which one watcher consumes, any number of pending requests can select
+	// on it to stop waiting for a reply that can no longer arrive.
+	closed    chan struct{}
+	closeOnce sync.Once
+
 	// pingCh receives a signal on each CurrentTime() callback, used by Ping().
 	// Buffered 1 so the callback never blocks.
 	pingCh chan struct{}
@@ -505,6 +512,7 @@ func newIbWrapper() *IbWrapper {
 		nextValidID:     make(chan int64, 1),
 		connectErrors:   make(chan error, 1),
 		disconnectCh:    make(chan struct{}, 1),
+		closed:          make(chan struct{}),
 		pingCh:          make(chan struct{}, 1),
 	}
 }
@@ -936,6 +944,7 @@ func (w *IbWrapper) ExecDetailsEnd(reqID int64) {
 // (e.g., TWS restart, network failure). We forward the signal to Client so it
 // can mark the connection unhealthy immediately, before the next health check.
 func (w *IbWrapper) ConnectionClosed() {
+	w.closeOnce.Do(func() { close(w.closed) })
 	select {
 	case w.disconnectCh <- struct{}{}:
 	default: // already signaled; Client hasn't drained it yet

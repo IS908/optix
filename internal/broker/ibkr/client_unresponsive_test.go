@@ -303,11 +303,97 @@ func TestRequestsReturnCtxErrWhenCallerCancelsFirst(t *testing.T) {
 	}
 }
 
+// awaitReply is the one wait behind every single-reply request. Its outcomes
+// are checked here against plain channels, including the two a fake Gateway
+// cannot stage reliably: an error delivered together with the done signal,
+// and the session closing while the request is pending.
+func TestAwaitReply(t *testing.T) {
+	ibErr := &ibAPIError{code: 200, message: "No security definition has been found for the request"}
+	open := func() chan struct{} { return make(chan struct{}) }
+	shut := func() chan struct{} { c := make(chan struct{}); close(c); return c }
+	noErr := func() chan error { return make(chan error, 1) }
+	withErr := func() chan error { c := make(chan error, 1); c <- ibErr; return c }
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	wantNil := func(t *testing.T, err error) {
+		if err != nil {
+			t.Fatalf("err = %v, want nil", err)
+		}
+	}
+	wantIBErr := func(t *testing.T, err error) {
+		if !errors.Is(err, ibErr) {
+			t.Fatalf("err = %v, want the IB error", err)
+		}
+	}
+
+	tests := []struct {
+		name   string
+		ctx    context.Context
+		done   func() chan struct{}
+		errCh  func() chan error
+		closed func() chan struct{}
+		rounds int
+		check  func(t *testing.T, err error)
+	}{
+		{name: "reply", ctx: context.Background(), done: shut, errCh: noErr, closed: open, rounds: 20, check: wantNil},
+		// The wrapper delivers an error and then closes done. Both are ready
+		// when the wait looks, the select picks either at random, and the
+		// caller must get the error every time — never an empty success.
+		{name: "error delivered together with done", ctx: context.Background(), done: shut, errCh: withErr, closed: open, rounds: 100, check: wantIBErr},
+		{name: "error only", ctx: context.Background(), done: open, errCh: withErr, closed: open, rounds: 20, check: wantIBErr},
+		{name: "session closed while pending", ctx: context.Background(), done: open, errCh: noErr, closed: shut, rounds: 20,
+			check: func(t *testing.T, err error) {
+				if !errors.Is(err, errConnectionLost) {
+					t.Fatalf("err = %v, want errConnectionLost", err)
+				}
+				if errors.Is(err, broker.ErrUnresponsive) {
+					t.Fatalf("a dropped connection must not read as connected-but-unresponsive: %v", err)
+				}
+			}},
+		// A reply or an error that made it in before the session closed wins.
+		{name: "reply, then session closed", ctx: context.Background(), done: shut, errCh: noErr, closed: shut, rounds: 100, check: wantNil},
+		{name: "error, then session closed", ctx: context.Background(), done: shut, errCh: withErr, closed: shut, rounds: 100, check: wantIBErr},
+		{name: "silence", ctx: context.Background(), done: open, errCh: noErr, closed: open, rounds: 1,
+			check: func(t *testing.T, err error) {
+				if !errors.Is(err, broker.ErrUnresponsive) {
+					t.Fatalf("err = %v, want broker.ErrUnresponsive", err)
+				}
+			}},
+		{name: "caller cancelled", ctx: cancelled, done: open, errCh: noErr, closed: open, rounds: 20,
+			check: func(t *testing.T, err error) {
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("err = %v, want context.Canceled", err)
+				}
+			}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			for i := 0; i < tt.rounds; i++ {
+				tt.check(t, awaitReply(tt.ctx, 20*time.Millisecond, tt.done(), tt.errCh(), tt.closed(), "a test request"))
+			}
+		})
+	}
+}
+
+func TestWrapReplyErrLeavesCallerCancellationBare(t *testing.T) {
+	if err := wrapReplyErr("getConID AAPL", context.Canceled); err != context.Canceled {
+		t.Fatalf("err = %#v, want context.Canceled itself", err)
+	}
+	if err := wrapReplyErr("getConID AAPL", context.DeadlineExceeded); err != context.DeadlineExceeded {
+		t.Fatalf("err = %#v, want context.DeadlineExceeded itself", err)
+	}
+	wrapped := wrapReplyErr("getConID AAPL", &unresponsiveError{what: "x", after: time.Second})
+	if !errors.Is(wrapped, broker.ErrUnresponsive) || !strings.HasPrefix(wrapped.Error(), "getConID AAPL: ") {
+		t.Fatalf("err = %v, want it prefixed and still ErrUnresponsive", wrapped)
+	}
+}
+
 func TestAwaitProbeReply(t *testing.T) {
 	closed := make(chan struct{})
 	close(closed)
 	errReady := make(chan error, 1)
-	errReady <- errors.New("ib error 200: no security definition")
+	errReady <- &ibAPIError{code: 200, message: "no security definition"}
 	cancelled, cancel := context.WithCancel(context.Background())
 	cancel()
 
@@ -327,7 +413,7 @@ func TestAwaitProbeReply(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := awaitProbeReply(tt.ctx, 50*time.Millisecond, tt.done, tt.errCh)
+			err := awaitProbeReply(tt.ctx, 50*time.Millisecond, tt.done, tt.errCh, make(chan struct{}))
 			if tt.wantErr == nil {
 				if err != nil {
 					t.Fatalf("err = %v, want nil", err)
@@ -658,5 +744,60 @@ func TestFallbackBrokerKeepsAnsweringGateway(t *testing.T) {
 	t.Cleanup(func() { _ = fb.Disconnect() })
 	if fb.UsingFallback() {
 		t.Fatal("fell back although the Gateway answered the probe")
+	}
+}
+
+// The contract lookup succeeds and the option-parameter request is rejected:
+// the rejection must come back as itself, promptly.
+func TestGetOptionChainReturnsOptionParamsError(t *testing.T) {
+	c := connectToGateway(t, gatewayBehavior{answerContracts: true, errorCode: "200"})
+	c.requestTimeout = 2 * time.Second
+
+	start := time.Now()
+	var err error
+	within(t, 5*time.Second, "GetOptionChain", func() {
+		_, err = c.GetOptionChain(context.Background(), "SPY", "")
+	})
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Errorf("GetOptionChain took %s: the error reply was not delivered", elapsed)
+	}
+	if err == nil || errors.Is(err, broker.ErrUnresponsive) {
+		t.Fatalf("err = %v, want the IB error 200", err)
+	}
+	if !strings.Contains(err.Error(), "200") || !strings.Contains(err.Error(), "params") {
+		t.Fatalf("err = %q, want IB code 200 from the option-parameter step", err)
+	}
+}
+
+// The Gateway goes away while a request is pending: the call ends as soon as
+// the session closes, and says the connection was lost — it does not sit out
+// its reply window and then claim the Gateway is connected but silent.
+func TestPendingRequestEndsWhenGatewayHangsUp(t *testing.T) {
+	g := startSilentGateway(t)
+	c := New(Config{Host: "127.0.0.1", Port: g.port(), ClientID: 7})
+	c.requestTimeout = 3 * time.Second
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := c.Connect(ctx); err != nil {
+		g.hangUp()
+		t.Fatalf("Connect: %v", err)
+	}
+	t.Cleanup(func() { _ = c.Disconnect() })
+
+	hang := time.AfterFunc(150*time.Millisecond, g.hangUp)
+	defer hang.Stop()
+	start := time.Now()
+	var err error
+	within(t, 5*time.Second, "GetOptionChain", func() {
+		_, err = c.GetOptionChain(context.Background(), "AAPL", "")
+	})
+	if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
+		t.Errorf("GetOptionChain took %s after the Gateway hung up at 150ms", elapsed)
+	}
+	if !errors.Is(err, errConnectionLost) {
+		t.Fatalf("err = %v, want errConnectionLost", err)
+	}
+	if errors.Is(err, broker.ErrUnresponsive) {
+		t.Fatalf("a dropped connection reported as unresponsive: %v", err)
 	}
 }

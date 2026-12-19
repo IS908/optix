@@ -870,4 +870,72 @@ func TestPooledConnUsableAfter(t *testing.T) {
 	if dead.usableAfter(errors.New("boom")) {
 		t.Error("a disconnected connection is never usable")
 	}
+	// A server-imposed budget ran out on a connection that still looks
+	// connected: the 10s quote budget is shorter than the 15s a silent Gateway
+	// needs to report ErrUnresponsive, so the deadline is the only signal.
+	if live.usableAfter(fmt.Errorf("get quote AAPL: %w", context.DeadlineExceeded)) {
+		t.Error("a connection that ran out a server-side deadline must be reconnected")
+	}
+	// The caller going away says nothing about the broker.
+	if !live.usableAfter(fmt.Errorf("get quote AAPL: %w", context.Canceled)) {
+		t.Error("a cancelled request must not cost the pool a reconnect")
+	}
+}
+
+// stallingBroker never answers a quote: it waits for the caller's ctx, as a
+// Gateway that is connected but silent does from the pool's point of view.
+type stallingBroker struct {
+	quoteMockBroker
+}
+
+func (b *stallingBroker) GetQuote(ctx context.Context, _ string) (*model.StockQuote, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+// A quote that runs out the server's own budget on a still-connected broker
+// sends that pool slot through reconnect instead of back into rotation — on
+// both the single-symbol and the watchlist path (#226).
+func TestStalledQuoteSendsPoolSlotThroughReconnect(t *testing.T) {
+	oldBudget := quoteFetchTimeout
+	quoteFetchTimeout = 80 * time.Millisecond
+	t.Cleanup(func() { quoteFetchTimeout = oldBudget })
+
+	newServer := func(t *testing.T) (*Server, *int32) {
+		var connects int32
+		s := newTestServer(t)
+		s.brokerPool.close()
+		s.brokerPool = newBrokerPool(1, func(_ context.Context, _ int64) (broker.Broker, error) {
+			atomic.AddInt32(&connects, 1)
+			return &stallingBroker{quoteMockBroker{mockBroker: mockBroker{connected: true}}}, nil
+		})
+		t.Cleanup(s.brokerPool.close)
+		return s, &connects
+	}
+	waitForReconnect := func(t *testing.T, connects *int32) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for atomic.LoadInt32(connects) < 2 {
+			if time.Now().After(deadline) {
+				t.Fatalf("broker created %d time(s): the stalled slot went back into the pool without a reconnect", atomic.LoadInt32(connects))
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+
+	t.Run("single symbol", func(t *testing.T) {
+		s, connects := newServer(t)
+		if _, err := s.doFetchSingleQuote(context.Background(), "AAPL"); err == nil {
+			t.Fatal("expected an error from a stalled quote")
+		}
+		waitForReconnect(t, connects)
+	})
+	t.Run("watchlist", func(t *testing.T) {
+		s, connects := newServer(t)
+		addWatchlistSymbols(t, s, "AAPL", "MSFT")
+		if _, err := s.doFetchQuickQuotes(context.Background()); err != nil {
+			t.Fatalf("doFetchQuickQuotes: %v", err)
+		}
+		waitForReconnect(t, connects)
+	})
 }

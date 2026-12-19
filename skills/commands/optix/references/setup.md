@@ -39,7 +39,9 @@ runtime (Go binary + Python engine) in this order:
   request fail with "connected but did not answer …" after its own window
   (10s; 30s for historical bars; a quote can take 15s) — there is no switch to
   Yahoo mid-command, and `analyze --watchlist` stops at the first such symbol.
-  An unknown symbol is a different case: it fails at once with IB error 200.
+  An unknown symbol is a different case: IB rejects it with error 200, which
+  `chain` reports at once and `quote` / `analyze` after their 5s wait for a
+  live quote.
 - `positions`, `trades` and `option-quote` **require IBKR**: account data and
   single-contract quotes have no Yahoo fallback; the commands print a clear
   error and exit non-zero when TWS/Gateway is not running. `portfolio …` and

@@ -122,13 +122,24 @@ func (c *pooledConn) isConnected() bool {
 }
 
 // usableAfter reports whether the connection can go back into the pool as it
-// is after a request on it failed with err. A broker that reports
-// broker.ErrUnresponsive still has its socket open — isConnected() stays true
-// — but has stopped answering, so handing it to the next caller would only
-// cost that caller the same reply window. It is sent through reconnect
-// instead, where FallbackBroker probes the primary again (#226).
+// is after a request on it failed with err. Two failures leave the socket
+// open — isConnected() stays true — and still mean "do not hand this to the
+// next caller":
+//
+//   - broker.ErrUnresponsive: the broker itself gave up on a reply.
+//   - context.DeadlineExceeded: one of the server's own request budgets ran
+//     out first. The quote budget (10s) is shorter than the 15s a silent
+//     Gateway needs before it reports ErrUnresponsive, so on that path the
+//     deadline is the only sign there is.
+//
+// Such a slot is sent through reconnect, where FallbackBroker probes the
+// primary again. context.Canceled is the caller going away and says nothing
+// about the broker (#226).
 func (c *pooledConn) usableAfter(err error) bool {
-	return c.isConnected() && !errors.Is(err, broker.ErrUnresponsive)
+	if errors.Is(err, broker.ErrUnresponsive) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	return c.isConnected()
 }
 
 // brokerPool manages a bounded set of persistent IBKR broker connections for

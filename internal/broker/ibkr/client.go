@@ -101,7 +101,7 @@ var (
 	minHandshakeWindow = 2 * time.Second
 )
 
-var errIBKRTransportTimeout = errors.New("timeout during the API handshake (TCP connected but the Gateway sent no server version)")
+var errIBKRTransportTimeout = errors.New("timeout before the API handshake started (no connection, or connected and the Gateway sent no server version)")
 
 var errIBKRHandshakeTimeout = errors.New("timeout waiting for NextValidID (TCP connected but handshake did not complete)")
 
@@ -323,6 +323,14 @@ func isTransportTimeout(err error) bool {
 // below is unit-testable directly against wrapper channels, without a real
 // TCP dial to IB Gateway/TWS (#192).
 func (c *Client) awaitHandshakeLocked(ctx context.Context, clientID int64, handshakeTimeout time.Duration) error {
+	// The transport handshake may have used up the whole window. A
+	// NextValidID that is already here must still win over an expired timer.
+	select {
+	case firstID := <-c.wrapper.nextValidID:
+		atomic.StoreInt64(&c.reqIDCounter, firstID)
+		return nil
+	default:
+	}
 	timer := time.NewTimer(handshakeTimeout)
 	defer timer.Stop()
 
@@ -636,6 +644,53 @@ func (e *unresponsiveError) Error() string {
 
 func (e *unresponsiveError) Unwrap() error { return broker.ErrUnresponsive }
 
+// errConnectionLost reports a request that was pending when the session to
+// the Gateway ended. It is deliberately not broker.ErrUnresponsive: nothing is
+// connected any more, and IsConnected() already says so.
+var errConnectionLost = errors.New("connection to IB Gateway/TWS was lost before the reply arrived")
+
+// awaitReply is the wait behind every request that expects a single reply:
+// the reply (done), an IB error addressed to the request (errCh), the session
+// ending (closed), the caller giving up (ctx), or the reply window running
+// out, which is reported as an unresponsiveError naming the request. Every
+// such wait carries its own window because the CLI passes
+// context.Background() — ctx alone would wait forever on a silent Gateway
+// (#226).
+func awaitReply(ctx context.Context, timeout time.Duration, done <-chan struct{}, errCh <-chan error, closed <-chan struct{}, what string) error {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return pendingError(errCh)
+	case err := <-errCh:
+		return err
+	case <-closed:
+		// A reply or an error that arrived before the session ended wins.
+		select {
+		case <-done:
+			return pendingError(errCh)
+		case err := <-errCh:
+			return err
+		default:
+		}
+		return fmt.Errorf("%s: %w", what, errConnectionLost)
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return &unresponsiveError{what: what, after: timeout}
+	}
+}
+
+// wrapReplyErr prefixes an awaitReply error with the operation, except for
+// the caller's own cancellation or deadline, which callers compare against
+// directly and which stays bare.
+func wrapReplyErr(prefix string, err error) error {
+	if err == context.Canceled || err == context.DeadlineExceeded {
+		return err
+	}
+	return fmt.Errorf("%s: %w", prefix, err)
+}
+
 // pendingError returns an error already routed to errCh, if any. The wrapper
 // delivers a request's error and then closes that request's done channel, so
 // a wait that woke on done must still look here — otherwise an IB rejection
@@ -689,25 +744,18 @@ func (c *Client) Probe(ctx context.Context) error {
 	defer c.wrapper.unregister(reqID)
 
 	c.ibClient.ReqContractDetails(reqID, stockContract(readinessProbeSymbol))
-	return awaitProbeReply(ctx, window, pcd.done, errCh)
+	return awaitProbeReply(ctx, window, pcd.done, errCh, c.wrapper.closed)
 }
 
-// awaitProbeReply is Probe's wait, split out so its outcomes are testable
-// against plain channels.
-func awaitProbeReply(ctx context.Context, timeout time.Duration, done <-chan struct{}, errCh <-chan error) error {
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
-	select {
-	case <-done:
+// awaitProbeReply is Probe's wait: awaitReply, except that an IB error
+// addressed to the probe is still an answer and so means ready.
+func awaitProbeReply(ctx context.Context, timeout time.Duration, done <-chan struct{}, errCh <-chan error, closed <-chan struct{}) error {
+	err := awaitReply(ctx, timeout, done, errCh, closed, "a readiness probe")
+	var ibErr *ibAPIError
+	if errors.As(err, &ibErr) {
 		return nil
-	case <-errCh:
-		// An error addressed to the probe is still an answer.
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return &unresponsiveError{what: "a readiness probe", after: timeout}
 	}
+	return err
 }
 
 // probeWindow sizes the readiness probe from the caller's remaining ctx
@@ -953,20 +1001,9 @@ func (c *Client) getHistoricalBars(ctx context.Context, symbol, timeframe, start
 	)
 
 	defer c.ibClient.CancelHistoricalData(reqID)
-	timer := time.NewTimer(replyTimeout)
-	defer timer.Stop()
-	select {
-	case <-pb.done:
-		if err := pendingError(errCh); err != nil {
-			return nil, fmt.Errorf("GetHistoricalBars %s: %w", symbol, err)
-		}
-	case err := <-errCh:
-		return nil, fmt.Errorf("GetHistoricalBars %s: %w", symbol, err)
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case <-timer.C:
-		return nil, fmt.Errorf("GetHistoricalBars %s: %w", symbol,
-			&unresponsiveError{what: fmt.Sprintf("the historical data request for %s", symbol), after: replyTimeout})
+	if err := awaitReply(ctx, replyTimeout, pb.done, errCh, c.wrapper.closed,
+		fmt.Sprintf("the historical data request for %s", symbol)); err != nil {
+		return nil, wrapReplyErr("GetHistoricalBars "+symbol, err)
 	}
 
 	bars := make([]model.OHLCV, 0, len(pb.bars))
@@ -996,20 +1033,9 @@ func (c *Client) getConID(ctx context.Context, symbol string) (int64, error) {
 
 	c.ibClient.ReqContractDetails(reqID, stockContract(symbol))
 
-	replyTimeout := orDefault(c.requestTimeout, ibRequestTimeout)
-	timer := time.NewTimer(replyTimeout)
-	defer timer.Stop()
-	select {
-	case <-pcd.done:
-		if err := pendingError(errCh); err != nil {
-			return 0, fmt.Errorf("getConID %s: %w", symbol, err)
-		}
-	case err := <-errCh:
-		return 0, fmt.Errorf("getConID %s: %w", symbol, err)
-	case <-ctx.Done():
-		return 0, ctx.Err()
-	case <-timer.C:
-		return 0, &unresponsiveError{what: fmt.Sprintf("the contract lookup for %s", symbol), after: replyTimeout}
+	if err := awaitReply(ctx, orDefault(c.requestTimeout, ibRequestTimeout), pcd.done, errCh, c.wrapper.closed,
+		fmt.Sprintf("the contract lookup for %s", symbol)); err != nil {
+		return 0, wrapReplyErr("getConID "+symbol, err)
 	}
 	if pcd.conID == 0 {
 		return 0, fmt.Errorf("getConID %s: no contract found", symbol)
@@ -1039,21 +1065,9 @@ func (c *Client) GetOptionChain(ctx context.Context, underlying string, expirati
 
 	c.ibClient.ReqSecDefOptParams(reqID, underlying, "", "STK", conID)
 
-	replyTimeout := orDefault(c.requestTimeout, ibRequestTimeout)
-	timer := time.NewTimer(replyTimeout)
-	defer timer.Stop()
-	select {
-	case <-pp.done:
-		if err := pendingError(errCh); err != nil {
-			return nil, fmt.Errorf("GetOptionChain %s params: %w", underlying, err)
-		}
-	case err := <-errCh:
-		return nil, fmt.Errorf("GetOptionChain %s params: %w", underlying, err)
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case <-timer.C:
-		return nil, fmt.Errorf("GetOptionChain %s: %w", underlying,
-			&unresponsiveError{what: fmt.Sprintf("the option parameters request for %s", underlying), after: replyTimeout})
+	if err := awaitReply(ctx, orDefault(c.requestTimeout, ibRequestTimeout), pp.done, errCh, c.wrapper.closed,
+		fmt.Sprintf("the option parameters request for %s", underlying)); err != nil {
+		return nil, wrapReplyErr(fmt.Sprintf("GetOptionChain %s params", underlying), err)
 	}
 
 	if len(pp.expirations) == 0 {

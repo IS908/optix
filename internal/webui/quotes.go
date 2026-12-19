@@ -154,6 +154,10 @@ func (s *Server) fetchSingleQuote(ctx context.Context, symbol string) (*QuoteTic
 	return v.(*QuoteTickerResponse), nil
 }
 
+// quoteFetchTimeout is the server's own budget for one ticker quote. A
+// variable so tests can shorten it.
+var quoteFetchTimeout = 10 * time.Second
+
 // doFetchQuickQuotes fetches quotes for all watchlist symbols concurrently.
 // Only calls broker.GetQuote — no bars, options, or analysis.
 func (s *Server) doFetchQuickQuotes(ctx context.Context) (*QuoteTickerResponse, error) {
@@ -190,6 +194,7 @@ func (s *Server) doFetchQuickQuotes(ctx context.Context) (*QuoteTickerResponse, 
 		idx  int
 		item QuoteTickerItem
 		ok   bool
+		err  error
 	}
 	results := make(chan result, len(items))
 	sem := make(chan struct{}, 5)
@@ -202,12 +207,12 @@ func (s *Server) doFetchQuickQuotes(ctx context.Context) (*QuoteTickerResponse, 
 			sem <- struct{}{}
 			defer func() { <-sem }()
 
-			symCtx, symCancel := context.WithTimeout(ctx, 10*time.Second)
+			symCtx, symCancel := context.WithTimeout(ctx, quoteFetchTimeout)
 			defer symCancel()
 
 			q, qErr := svc.GetQuote(symCtx, sym)
 			if qErr != nil {
-				results <- result{idx: idx, ok: false}
+				results <- result{idx: idx, ok: false, err: qErr}
 				return
 			}
 			results <- result{
@@ -226,6 +231,11 @@ func (s *Server) doFetchQuickQuotes(ctx context.Context) (*QuoteTickerResponse, 
 		if r.ok {
 			ordered[r.idx] = r.item
 			mask[r.idx] = true
+			continue
+		}
+		// One symbol stalling is enough: the connection is shared.
+		if !conn.usableAfter(r.err) {
+			healthy = false
 		}
 	}
 	quotes := make([]QuoteTickerItem, 0, len(items))
@@ -245,7 +255,7 @@ func (s *Server) doFetchQuickQuotes(ctx context.Context) (*QuoteTickerResponse, 
 
 // doFetchSingleQuote fetches a quote for a single symbol.
 func (s *Server) doFetchSingleQuote(ctx context.Context, symbol string) (*QuoteTickerResponse, error) {
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, quoteFetchTimeout)
 	defer cancel()
 
 	session := model.USMarketSession(time.Now())

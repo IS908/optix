@@ -24,27 +24,32 @@ const (
 var ValidViews = []View{ViewPremarket, ViewIntraday, ViewPostclose, ViewEvent, ViewShock}
 
 // viewCompositions：代码默认（M1 不上 yaml —— #102/#103 教训）。
+// #222：现货时段视图（intraday/postclose）补纳指综合 IXIC；premarket/intraday/
+// postclose 补黄金 GOLD（event/shock 原本就有），故任一视图的 pulse 都带黄金。
 var viewCompositions = map[View][]AssetRef{
 	ViewPremarket: {
 		{ID: "ES", Class: ClassFuture}, {ID: "NQ", Class: ClassFuture},
 		{ID: "YM", Class: ClassFuture}, {ID: "RTY_F", Class: ClassFuture},
 		{ID: "VIX", Class: ClassIndex}, {ID: "US10Y", Class: ClassYield},
 		{ID: "DXY", Class: ClassFX}, {ID: "WTI", Class: ClassFuture},
+		{ID: "GOLD", Class: ClassFuture},
 		{ID: "SOX_PROXY", Class: ClassStock},
 	},
 	ViewIntraday: {
 		{ID: "SPX", Class: ClassIndex}, {ID: "NDX", Class: ClassIndex},
+		{ID: "IXIC", Class: ClassIndex},
 		{ID: "DJI", Class: ClassIndex}, {ID: "SOX", Class: ClassIndex},
 		{ID: "RTY", Class: ClassIndex}, {ID: "VIX", Class: ClassIndex},
 		{ID: "US10Y", Class: ClassYield}, {ID: "DXY", Class: ClassFX},
-		{ID: "WTI", Class: ClassFuture},
+		{ID: "WTI", Class: ClassFuture}, {ID: "GOLD", Class: ClassFuture},
 	},
 	ViewPostclose: {
 		{ID: "SPX", Class: ClassIndex}, {ID: "NDX", Class: ClassIndex},
+		{ID: "IXIC", Class: ClassIndex},
 		{ID: "DJI", Class: ClassIndex}, {ID: "SOX", Class: ClassIndex},
 		{ID: "RTY", Class: ClassIndex}, {ID: "VIX", Class: ClassIndex},
 		{ID: "US10Y", Class: ClassYield}, {ID: "DXY", Class: ClassFX},
-		{ID: "WTI", Class: ClassFuture},
+		{ID: "WTI", Class: ClassFuture}, {ID: "GOLD", Class: ClassFuture},
 	},
 	ViewEvent: {
 		{ID: "SPX", Class: ClassIndex}, {ID: "NDX", Class: ClassIndex},

@@ -20,6 +20,11 @@ type EarningsEvent struct {
 	EPSEstimate    *float64
 	EPSReported    *float64
 	EPSSurprisePct *float64
+	// Revenue fields are best-effort: yfinance has a revenue consensus only for
+	// the next scheduled report and reported revenue only once the quarterly
+	// income statement catches up, so both are frequently nil.
+	RevenueEstimate *float64
+	RevenueReported *float64
 }
 
 // RawEarnings fetches raw Yahoo earnings-date rows for arbitrary stock tickers.
@@ -50,6 +55,8 @@ type rawEarningsRow struct {
 	EPSEstimate    *float64 `json:"eps_estimate"`
 	EPSReported    *float64 `json:"eps_reported"`
 	EPSSurprisePct *float64 `json:"eps_surprise_pct"`
+	RevenueEst     *float64 `json:"revenue_estimate"`
+	RevenueRep     *float64 `json:"revenue_reported"`
 }
 
 func parseRawEarnings(raw []byte) (map[string][]EarningsEvent, error) {
@@ -71,12 +78,14 @@ func parseRawEarnings(raw []byte) (map[string][]EarningsEvent, error) {
 				rowSym = cleanSym
 			}
 			out[cleanSym] = append(out[cleanSym], EarningsEvent{
-				Symbol:         rowSym,
-				EventTime:      ts.UTC(),
-				Timing:         r.Timing,
-				EPSEstimate:    r.EPSEstimate,
-				EPSReported:    r.EPSReported,
-				EPSSurprisePct: r.EPSSurprisePct,
+				Symbol:          rowSym,
+				EventTime:       ts.UTC(),
+				Timing:          r.Timing,
+				EPSEstimate:     r.EPSEstimate,
+				EPSReported:     r.EPSReported,
+				EPSSurprisePct:  r.EPSSurprisePct,
+				RevenueEstimate: r.RevenueEst,
+				RevenueReported: r.RevenueRep,
 			})
 		}
 	}

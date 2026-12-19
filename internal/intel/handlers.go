@@ -110,6 +110,7 @@ func (h *Handlers) handlePulse(w http.ResponseWriter, r *http.Request) {
 	}
 	view := marketdata.View(r.URL.Query().Get("view"))
 	inferred := false
+	now := h.now()
 	if view == "" {
 		// HTTP auto-view: phase clock PLUS override promotion to event/shock via
 		// resolveAutoView (FOMC/CPI day → event, live shock regime → shock).
@@ -118,7 +119,6 @@ func (h *Handlers) handlePulse(w http.ResponseWriter, r *http.Request) {
 		// different inference — a snapshot's `view` field is not portable across
 		// the two surfaces when view_inferred=true. See cli/pulse.go and the
 		// CLAUDE.md `handlers.go` description. (#163)
-		now := h.now()
 		view = h.resolveAutoView(r.Context(), now, PhaseAt(now)).View
 		inferred = true
 	} else if !ValidView(view) {
@@ -132,7 +132,7 @@ func (h *Handlers) handlePulse(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	writeJSON(w, ToPulseDTO(snap, inferred))
+	writeJSON(w, ToPulseDTO(snap, inferred, now))
 }
 
 func (h *Handlers) handleJournal(w http.ResponseWriter, r *http.Request) {
@@ -453,20 +453,42 @@ type AssetDTO struct {
 
 // PulseDTO 是 pulse JSON 契约顶层（agent / SPA / CLI 共用）。
 type PulseDTO struct {
-	SnapshotAt   time.Time  `json:"snapshot_at"`
-	View         string     `json:"view"`
-	ViewInferred bool       `json:"view_inferred"`
-	Assets       []AssetDTO `json:"assets"`
-	Missing      []string   `json:"missing,omitempty"`
-	Warnings     []string   `json:"warnings,omitempty"`
+	SnapshotAt   time.Time `json:"snapshot_at"`
+	View         string    `json:"view"`
+	ViewInferred bool      `json:"view_inferred"`
+	// Calendar：交易日历状态（#222 P0-3）—— 周末/休市日 pulse 仍会给出上一时段
+	// 的定格快照，消费方靠它判断「今天到底有没有开市」。
+	Calendar CalendarDTO `json:"calendar"`
+	Assets   []AssetDTO  `json:"assets"`
+	// Sectors：11 只 SPDR 行业 ETF（仅 CLI --with-sectors 请求时出现）。取数失败
+	// 的 ETF 进 Missing，不静默吞掉。
+	// omitzero（非 omitempty）：未请求时为 nil → 省略；请求了但全部失败时是非 nil
+	// 空切片 → 输出 []，消费方能区分「没要」与「要了但一只都没取到」。
+	Sectors  []marketdata.SectorQuote `json:"sectors,omitzero"`
+	Missing  []string                 `json:"missing,omitempty"`
+	Warnings []string                 `json:"warnings,omitempty"`
 }
 
-// ToPulseDTO 把快照转为线上契约。Assets 永远是 []（空也不为 null）。
-func ToPulseDTO(snap *marketdata.PulseSnapshot, inferred bool) PulseDTO {
+// WithSectors 返回附带行业 ETF 卡的副本。Missing/Warnings 先拷贝再追加：DTO 的
+// 这两个切片与缓存共享的快照同底层数组，原地 append 会污染缓存。
+func (d PulseDTO) WithSectors(s marketdata.SectorSnapshot) PulseDTO {
+	d.Sectors = s.Sectors
+	if d.Sectors == nil {
+		d.Sectors = []marketdata.SectorQuote{}
+	}
+	d.Missing = append(append([]string(nil), d.Missing...), s.Missing...)
+	d.Warnings = append(append([]string(nil), d.Warnings...), s.Warnings...)
+	return d
+}
+
+// ToPulseDTO 把快照转为线上契约。Assets 永远是 []（空也不为 null）。now 只用于
+// calendar（交易日历是「此刻」的状态，不是快照时刻的 —— 快照可能来自 60s 缓存）。
+func ToPulseDTO(snap *marketdata.PulseSnapshot, inferred bool, now time.Time) PulseDTO {
 	out := PulseDTO{
 		SnapshotAt: snap.SnapshotAt, View: string(snap.View), ViewInferred: inferred,
-		Assets:  make([]AssetDTO, 0, len(snap.Assets)),
-		Missing: snap.Missing, Warnings: snap.Warnings,
+		Calendar: CalendarAt(now),
+		Assets:   make([]AssetDTO, 0, len(snap.Assets)),
+		Missing:  snap.Missing, Warnings: snap.Warnings,
 	}
 	for _, a := range snap.Assets {
 		dto := AssetDTO{

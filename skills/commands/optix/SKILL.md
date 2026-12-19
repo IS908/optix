@@ -214,14 +214,32 @@ Multi-asset market snapshot: indices, futures proxies, FX, yields, vol family.
 bash bin/optix.sh pulse --format json
 bash bin/optix.sh pulse --view premarket --format json
 bash bin/optix.sh pulse --format json --with-sparkline
+bash bin/optix.sh pulse --view postclose --with-sectors --format json
 ```
 
 View defaults to clock inference (premarket/intraday/postclose, America/New_York);
 off-hours (隔夜/周末/NYSE 假日) map to `postclose` — last session's frozen
-snapshot (built-in NYSE 2026–2027 calendar). `event`/`shock` views via explicit
+snapshot (built-in NYSE 2026–2028 calendar). `event`/`shock` views via explicit
 `--view`. Each asset carries a `basis` label (delayed/approx/frozen); failed
 assets appear in `missing[]` without failing the command. Exit codes: 0 success
 (even with warnings) · 1 with --strict when no data · 3 SQLite error.
+
+- **Assets**: the cash-session views (`intraday`/`postclose`) carry the three
+  headline indices — `SPX`, `DJI` and `IXIC` (Nasdaq Composite; `NDX` is the
+  Nasdaq-100) — and every view carries `GOLD` (`GC=F` front-month future,
+  basis-labeled).
+- **`change` / `change_pct`** are measured against the previous **official
+  regular-session close**, not the previous day's last after-hours print.
+- **`calendar`** (always present, top level): `today_et`, `is_trading_day`,
+  `is_early_close`, `early_close_et`, `holiday_name`, `last_trading_day`,
+  `next_trading_day`. **Check `is_trading_day` before writing "today's close"**:
+  on a weekend/holiday the snapshot is the frozen `last_trading_day` session.
+  `last_trading_day` is the most recent session whose regular close has already
+  happened (today once the bell has rung, otherwise the previous trading day).
+- **`--with-sectors`** adds `sectors[]`: the 11 SPDR sector ETFs (XLK XLY XLC
+  XLE XLF XLI XLV XLP XLU XLRE XLB) with `price`, `prev_close`, `change_pct`,
+  `session_date` and `basis` (`frozen` = that session's close, `delayed` = the
+  session is still open). A sector that fails to fetch is listed in `missing[]`.
 
 The same phase clock + pulse contract powers the embedded Market Intel cockpit:
 launch `optix-server` and open `http://127.0.0.1:8080/intel/` in a browser for
@@ -257,7 +275,53 @@ engine required** — uses yfinance subprocesses plus the embedded sector map.
 ```bash
 bash bin/optix.sh postclose
 bash bin/optix.sh postclose --format json
+# One command for a full close brief (watchlist + indices + sectors + earnings):
+bash bin/optix.sh postclose --all-watchlist --with-pulse --with-sectors --fresh-only --format json
+# Optional PNGs (local Python + matplotlib; implies --all-watchlist --with-sectors):
+bash bin/optix.sh postclose --render-charts ./charts --format json
 ```
+
+All prices describe the **last completed regular session** (`session_date`;
+compare with `calendar.last_trading_day`). Closes come from official unadjusted
+daily bars — `basis: "approx"` plus a warning marks the degraded case where they
+had to be derived from 5m bars.
+
+Percent fields — three different bases, do not mix them:
+
+| Field | Meaning |
+|---|---|
+| `change_vs_prev_close_pct` | regular close vs **previous** regular close — the headline day change (`regular_pct` is the same number under its legacy name) |
+| `intraday_open_to_close_pct` | regular close vs the same day's regular open |
+| `after_hours_pct` | after-hours price vs the regular close |
+| `combined_pct` | after-hours price vs the previous regular close (movers are ranked by this) |
+
+Flags:
+
+- `--all-watchlist` → `watchlist_quotes[]`: **every** watchlist symbol (movers
+  only keep the top/bottom 8) with `prev_close`, `regular_open`,
+  `regular_close`, `after_hours_price` (null when no after-hours bar), the pct
+  fields above, `volume`, `vol_ratio` (vs the mean of the prior 20 sessions;
+  null with fewer than 20), and `name` / `market` / `exchange` / `country` /
+  `is_adr`. `is_adr` is a **heuristic** (US-listed equity, non-US issuer
+  country, non-USD reporting currency) — yfinance has no authoritative ADR
+  flag; null means undecidable. Symbols without data go to
+  `watchlist_missing[]`.
+- `--fresh-only` drops `stale: true` earnings (older than 14 days) from
+  `earnings.reports`; `earnings.stale_dropped` says how many.
+- `earnings.upcoming_earnings[]` (always present): scheduled reports in the next
+  5 trading days (`--upcoming-days N` to change) for watchlist ∪ the curated
+  set, with `timing` (premarket/postmarket/unknown) and `trading_days_away`.
+- `revenue_estimate` / `revenue_reported` are best-effort and usually absent:
+  yfinance only has a revenue consensus for the *next* report, and reported
+  revenue only after its quarterly income statement catches up. Absent means
+  "not available", never zero.
+- `--with-pulse` → `pulse` (the postclose-view pulse, same schema as
+  `pulse --view postclose --format json`); `--with-sectors` → `sectors`
+  (self-contained card with its own `missing[]`).
+- `--render-charts <dir>` writes `sectors_overview.png` and
+  `watchlist_movers.png` and reports them under `charts.files`; rendering
+  problems are `charts.warnings`, never a command failure.
+- `calendar` is always present at the top level (same shape as in `pulse`).
 
 Agents should read `postclose --format json` at the 16:30 对账 / 收盘后
 checkpoint. It complements `intel reconcile`: `postclose` supplies structured

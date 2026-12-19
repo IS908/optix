@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/IS908/optix/internal/intelshared"
 	"github.com/IS908/optix/internal/marketdata"
 )
 
@@ -29,16 +30,18 @@ func BuildEarningsReports(raw map[string][]marketdata.EarningsEvent, now time.Ti
 				symbol = strings.ToUpper(strings.TrimSpace(sym))
 			}
 			out = append(out, EarningsReport{
-				Symbol:         symbol,
-				Source:         "yfinance",
-				Basis:          string(marketdata.BasisDelayed),
-				EventTime:      r.EventTime.UTC(),
-				Timing:         r.Timing,
-				EPSEstimate:    r.EPSEstimate,
-				EPSReported:    r.EPSReported,
-				EPSSurprisePct: r.EPSSurprisePct,
-				SurpriseLabel:  surpriseLabel(r.EPSReported, r.EPSEstimate, r.EPSSurprisePct),
-				Stale:          r.EventTime.Before(staleBefore),
+				Symbol:          symbol,
+				Source:          "yfinance",
+				Basis:           string(marketdata.BasisDelayed),
+				EventTime:       r.EventTime.UTC(),
+				Timing:          r.Timing,
+				EPSEstimate:     r.EPSEstimate,
+				EPSReported:     r.EPSReported,
+				EPSSurprisePct:  r.EPSSurprisePct,
+				RevenueEstimate: r.RevenueEstimate,
+				RevenueReported: r.RevenueReported,
+				SurpriseLabel:   surpriseLabel(r.EPSReported, r.EPSEstimate, r.EPSSurprisePct),
+				Stale:           r.EventTime.Before(staleBefore),
 			})
 		}
 	}
@@ -49,6 +52,70 @@ func BuildEarningsReports(raw map[string][]marketdata.EarningsEvent, now time.Ti
 		return out[i].EventTime.Before(out[j].EventTime)
 	})
 	return out
+}
+
+// BuildUpcomingEarnings lists not-yet-reported earnings dates from now through
+// the days-th trading day after today (ET calendar dates, NYSE calendar aware),
+// soonest first. A row that already carries a reported EPS is never upcoming,
+// whatever its timestamp says.
+func BuildUpcomingEarnings(raw map[string][]marketdata.EarningsEvent, watchlist map[string]bool, now time.Time, days int) []UpcomingEarnings {
+	out := []UpcomingEarnings{}
+	if days <= 0 {
+		return out
+	}
+	today := now.In(nyLoc).Format(dateLayout)
+	lastDay := intelshared.TradingDaysAhead(now, days).Format(dateLayout)
+	for sym, rows := range raw {
+		for _, r := range rows {
+			if r.EPSReported != nil || !r.EventTime.After(now) {
+				continue
+			}
+			eventDay := r.EventTime.In(nyLoc).Format(dateLayout)
+			if eventDay > lastDay {
+				continue
+			}
+			symbol := strings.ToUpper(strings.TrimSpace(r.Symbol))
+			if symbol == "" {
+				symbol = strings.ToUpper(strings.TrimSpace(sym))
+			}
+			out = append(out, UpcomingEarnings{
+				Symbol:          symbol,
+				Source:          "yfinance",
+				Basis:           string(marketdata.BasisDelayed),
+				EventTime:       r.EventTime.UTC(),
+				EventDateET:     eventDay,
+				Timing:          r.Timing,
+				TradingDaysAway: tradingDaysBetween(today, r.EventTime),
+				EPSEstimate:     r.EPSEstimate,
+				RevenueEstimate: r.RevenueEstimate,
+				Watchlist:       watchlist[symbol],
+			})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].EventTime.Equal(out[j].EventTime) {
+			return out[i].Symbol < out[j].Symbol
+		}
+		return out[i].EventTime.Before(out[j].EventTime)
+	})
+	return out
+}
+
+// tradingDaysBetween counts trading days d with today < d <= event's ET date.
+func tradingDaysBetween(today string, event time.Time) int {
+	eventDay := event.In(nyLoc).Format(dateLayout)
+	n := 0
+	day, _ := time.ParseInLocation(dateLayout, today, nyLoc)
+	for i := 0; i < 60; i++ { // bounded: the window is at most 20 trading days
+		day = day.AddDate(0, 0, 1)
+		if day.Format(dateLayout) > eventDay {
+			break
+		}
+		if intelshared.IsTradingDay(day) {
+			n++
+		}
+	}
+	return n
 }
 
 func surpriseLabel(reported, estimate, surprisePct *float64) string {

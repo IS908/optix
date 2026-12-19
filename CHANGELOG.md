@@ -12,6 +12,19 @@ above it.
 
 ## [Unreleased]
 
+### Changed
+
+- `optix chain` now returns only strikes within ±15% of the underlying price by
+  default instead of the full chain (AAPL, one expiry: 152 strikes → 39, JSON
+  287 KB → 74 KB). `--moneyness <pct>` sets the window, `--strikes <N>` keeps N
+  strikes each side of spot, `--right P|C` keeps one side, and `--all-strikes`
+  restores the previous full output. JSON gains `strike_window` (mode, applied,
+  spot, bounds), `strikes_total` / `strikes_returned` (top level and per
+  expiration) and `warnings[]`; `underlying_price` is now filled with the spot
+  used. If the underlying price is unavailable the window is not applied and a
+  warning says so. Trimming happens in the CLI only — `broker.GetOptionChain`
+  and its other callers are unchanged.
+
 ## [0.17.0] - 2026-12-19
 
 ### Added

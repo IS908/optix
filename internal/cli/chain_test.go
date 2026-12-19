@@ -26,7 +26,7 @@ func TestRenderOptionChainText(t *testing.T) {
 	}
 
 	var out bytes.Buffer
-	renderOptionChainText(&out, chain, "yfinance")
+	renderOptionChainText(&out, buildChainView(chain, chainFilter{Mode: chainModeAll}, spotRef{}), "yfinance")
 
 	got := out.String()
 	for _, want := range []string{

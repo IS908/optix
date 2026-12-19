@@ -12,6 +12,24 @@ above it.
 
 ## [Unreleased]
 
+### Fixed
+
+- Commands no longer hang forever when IB Gateway accepts the connection but
+  answers no request (#226) — the state seen around its nightly reset, where
+  `quote`, `chain` and `analyze` waited indefinitely and left processes behind
+  for days. Two changes:
+  - After connecting, the IBKR client sends one contract lookup as a readiness
+    probe (5s). A Gateway that stays silent is treated like an unreachable one:
+    commands with a Yahoo Finance fallback use it and say so on stderr;
+    IBKR-only commands (`positions`, `trades`, …) fail with the existing "requires
+    IBKR" error. The probe costs about 0.1s against a healthy Gateway.
+  - The three waits that had no deadline of their own — contract lookup, option
+    parameters, historical bars (including the one-bar fallback inside
+    `GetQuote`) — now give up after 10s / 10s / 30s with
+    `broker.ErrUnresponsive`, so a Gateway that goes silent *after* the probe
+    produces an error instead of a hang. There is no mid-command switch to
+    Yahoo in that case: one command never mixes sources under one label.
+
 ## [0.17.2] - 2026-12-19
 
 ### Changed

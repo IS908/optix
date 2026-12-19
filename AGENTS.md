@@ -258,6 +258,7 @@ When changing skill behavior, edit `skills/commands/optix/SKILL.md` (core descri
 - **Python module not found**: Run `python/.venv/bin/pip install -e python/` to install `optix-engine` package
 - **Integration tests fail**: Ensure Python server is running on `localhost:50052`
 - **IBKR connection errors**: Verify TWS/Gateway is running and API connections are enabled in settings
+- **IBKR connected but silent**: IB Gateway can accept the socket and finish the API handshake while answering no request (seen around its nightly reset). `FallbackBroker.Connect` probes the primary once (`broker.ReadinessProber`, one contract lookup, 5s) and falls back to Yahoo when it stays silent; the IBKR client's own request waits give up with `broker.ErrUnresponsive` after 10s (30s for historical bars). New request/response waits in `internal/broker/ibkr` must carry their own timer — the CLI passes `context.Background()`, so `ctx.Done()` alone never fires (#226)
 - **Protobuf changes not reflected**: Run `make proto` to regenerate Go/Python code
 - **Port aliases**: `--ib-port=gateway` (4001, default), `--ib-port=tws` (7496), or use numeric port directly (e.g., `--ib-port=7497` for paper TWS)
 - **Web UI shows stale data**: Use `?refresh=true` to bypass cache, or check `last_refreshed_at` timestamps in SQLite

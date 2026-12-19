@@ -35,6 +35,30 @@ const (
 
 	ibHandshakeTimeout = 10 * time.Second
 
+	// Reply windows (#226). A Gateway that is up but cut off from IB's servers
+	// accepts every request and answers none, and the CLI passes
+	// context.Background(), so a wait bounded only by ctx never returns. Each
+	// request/response wait therefore carries its own window; a caller's
+	// shorter ctx deadline still wins.
+	//
+	// ibRequestTimeout covers single round trips that normally finish well
+	// under a second (contract details, option parameters, the one-bar quote
+	// fallback). ibHistoricalTimeout covers historical downloads, which can
+	// legitimately take several seconds for long ranges.
+	ibRequestTimeout    = 10 * time.Second
+	ibHistoricalTimeout = 30 * time.Second
+
+	// ibProbeTimeout bounds the post-connect readiness probe. Shorter than a
+	// request window because it is paid on every connect to a silent Gateway
+	// before falling back to Yahoo Finance.
+	ibProbeTimeout = 5 * time.Second
+	// minProbeWindow is the smallest window in which silence is taken to mean
+	// "unresponsive". With less ctx budget than this the probe is skipped.
+	minProbeWindow = 1 * time.Second
+	// readinessProbeSymbol only needs to be a contract every account can
+	// resolve without a market-data subscription.
+	readinessProbeSymbol = "SPY"
+
 	// maxTimeoutRetries bounds how many handshake-TIMEOUT failures (as
 	// opposed to error 326, clientID-in-use) runClientIDAttempts will retry
 	// within a single Connect() call (#192 round 2 — hybrid retry policy).
@@ -139,6 +163,12 @@ type Client struct {
 	// fallbackHandshakeReserve) (#192 round 2). Tests override this field
 	// directly to keep wedge/timeout scenarios fast.
 	handshakeTimeout time.Duration
+
+	// Reply windows; see ibRequestTimeout. Zero means the default, so Client
+	// values built as struct literals in tests keep working. Tests shorten them.
+	requestTimeout    time.Duration
+	historicalTimeout time.Duration
+	probeTimeout      time.Duration
 
 	mu            sync.RWMutex
 	connected     bool
@@ -552,6 +582,92 @@ func (c *Client) Ping(ctx context.Context) error {
 	}
 }
 
+// unresponsiveError reports a request the Gateway accepted and never
+// answered. It unwraps to broker.ErrUnresponsive.
+type unresponsiveError struct {
+	what  string
+	after time.Duration
+}
+
+func (e *unresponsiveError) Error() string {
+	return fmt.Sprintf("IB Gateway/TWS is connected but did not answer %s within %s", e.what, e.after)
+}
+
+func (e *unresponsiveError) Unwrap() error { return broker.ErrUnresponsive }
+
+func orDefault(d, def time.Duration) time.Duration {
+	if d > 0 {
+		return d
+	}
+	return def
+}
+
+// Probe checks that the Gateway answers requests, not merely that the socket
+// and API handshake are up (#226). It resolves one well-known contract — the
+// same request that was observed hanging — and treats any reply addressed to
+// it, including an IB error, as proof the Gateway is processing requests.
+//
+// It returns an error wrapping broker.ErrUnresponsive on silence, ctx.Err()
+// when the caller cancelled, and nil when the Gateway answered. When the
+// caller's ctx leaves too little budget to tell silence from slowness the
+// probe is skipped and nil is returned: the per-request reply windows still
+// bound every later call. Implements broker.ReadinessProber.
+func (c *Client) Probe(ctx context.Context) error {
+	if !c.IsConnected() {
+		return fmt.Errorf("ibkr: not connected (clientID %d)", c.cfg.ClientID)
+	}
+	window, ok := probeWindow(ctx, orDefault(c.probeTimeout, ibProbeTimeout))
+	if !ok {
+		return nil
+	}
+
+	reqID := c.nextReqID()
+	pcd := c.wrapper.registerContractDetails(reqID)
+	errCh := c.wrapper.registerError(reqID)
+	defer c.wrapper.unregister(reqID)
+
+	c.ibClient.ReqContractDetails(reqID, stockContract(readinessProbeSymbol))
+	return awaitProbeReply(ctx, window, pcd.done, errCh)
+}
+
+// awaitProbeReply is Probe's wait, split out so its outcomes are testable
+// against plain channels.
+func awaitProbeReply(ctx context.Context, timeout time.Duration, done <-chan struct{}, errCh <-chan error) error {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return nil
+	case <-errCh:
+		// An error addressed to the probe is still an answer.
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return &unresponsiveError{what: "a readiness probe", after: timeout}
+	}
+}
+
+// probeWindow sizes the readiness probe from the caller's remaining ctx
+// budget, mirroring perAttemptHandshakeWindow: min(def, remaining −
+// fallbackHandshakeReserve), so the ctx is still alive afterwards for
+// FallbackBroker to switch to Yahoo Finance. ok is false when less than
+// minProbeWindow would remain — too little to call silence "unresponsive".
+func probeWindow(ctx context.Context, def time.Duration) (window time.Duration, ok bool) {
+	deadline, hasDeadline := ctx.Deadline()
+	if !hasDeadline {
+		return def, true
+	}
+	window = time.Until(deadline) - fallbackHandshakeReserve
+	if window > def {
+		window = def
+	}
+	if window < minProbeWindow {
+		return 0, false
+	}
+	return window, true
+}
+
 // IsConnected returns the connection status.
 func (c *Client) IsConnected() bool {
 	c.mu.RLock()
@@ -732,6 +848,12 @@ func (c *Client) GetMarketDepth(ctx context.Context, symbol string, levels int) 
 // For intraday bars (< 1 day), useRTH is false during extended-hours sessions
 // so that pre-market and after-hours bars are included.
 func (c *Client) GetHistoricalBars(ctx context.Context, symbol, timeframe, startDate, endDate string) ([]model.OHLCV, error) {
+	return c.getHistoricalBars(ctx, symbol, timeframe, startDate, endDate, orDefault(c.historicalTimeout, ibHistoricalTimeout))
+}
+
+// getHistoricalBars is GetHistoricalBars with an explicit reply window, so
+// the one-bar quote fallback can use the short request window.
+func (c *Client) getHistoricalBars(ctx context.Context, symbol, timeframe, startDate, endDate string, replyTimeout time.Duration) ([]model.OHLCV, error) {
 	if !c.IsConnected() {
 		return nil, fmt.Errorf("not connected to IB Gateway/TWS")
 	}
@@ -767,12 +889,17 @@ func (c *Client) GetHistoricalBars(ctx context.Context, symbol, timeframe, start
 	)
 
 	defer c.ibClient.CancelHistoricalData(reqID)
+	timer := time.NewTimer(replyTimeout)
+	defer timer.Stop()
 	select {
 	case <-pb.done:
 	case err := <-errCh:
 		return nil, fmt.Errorf("GetHistoricalBars %s: %w", symbol, err)
 	case <-ctx.Done():
 		return nil, ctx.Err()
+	case <-timer.C:
+		return nil, fmt.Errorf("GetHistoricalBars %s: %w", symbol,
+			&unresponsiveError{what: fmt.Sprintf("the historical data request for %s", symbol), after: replyTimeout})
 	}
 
 	bars := make([]model.OHLCV, 0, len(pb.bars))
@@ -800,12 +927,17 @@ func (c *Client) getConID(ctx context.Context, symbol string) (int64, error) {
 
 	c.ibClient.ReqContractDetails(reqID, stockContract(symbol))
 
+	replyTimeout := orDefault(c.requestTimeout, ibRequestTimeout)
+	timer := time.NewTimer(replyTimeout)
+	defer timer.Stop()
 	select {
 	case <-pcd.done:
 	case err := <-errCh:
 		return 0, fmt.Errorf("getConID %s: %w", symbol, err)
 	case <-ctx.Done():
 		return 0, ctx.Err()
+	case <-timer.C:
+		return 0, &unresponsiveError{what: fmt.Sprintf("the contract lookup for %s", symbol), after: replyTimeout}
 	}
 	if pcd.conID == 0 {
 		return 0, fmt.Errorf("getConID %s: no contract found", symbol)
@@ -835,12 +967,18 @@ func (c *Client) GetOptionChain(ctx context.Context, underlying string, expirati
 
 	c.ibClient.ReqSecDefOptParams(reqID, underlying, "", "STK", conID)
 
+	replyTimeout := orDefault(c.requestTimeout, ibRequestTimeout)
+	timer := time.NewTimer(replyTimeout)
+	defer timer.Stop()
 	select {
 	case <-pp.done:
 	case err := <-errCh:
 		return nil, fmt.Errorf("GetOptionChain %s params: %w", underlying, err)
 	case <-ctx.Done():
 		return nil, ctx.Err()
+	case <-timer.C:
+		return nil, fmt.Errorf("GetOptionChain %s: %w", underlying,
+			&unresponsiveError{what: fmt.Sprintf("the option parameters request for %s", underlying), after: replyTimeout})
 	}
 
 	if len(pp.expirations) == 0 {
@@ -1172,7 +1310,8 @@ func isNoSubscriptionErr(err error) bool {
 // quoteFromHistory builds a StockQuote from the most recent historical daily bar.
 // Used as fallback when live/delayed market data is not subscribed.
 func (c *Client) quoteFromHistory(ctx context.Context, symbol string) (*model.StockQuote, error) {
-	bars, err := c.GetHistoricalBars(ctx, symbol, "1 day", "", "")
+	// One daily bar: use the short request window, not the download window.
+	bars, err := c.getHistoricalBars(ctx, symbol, "1 day", "", "", orDefault(c.requestTimeout, ibRequestTimeout))
 	if err != nil || len(bars) == 0 {
 		return nil, fmt.Errorf("GetQuote %s: no market data subscription and historical fallback failed: %w", symbol, err)
 	}

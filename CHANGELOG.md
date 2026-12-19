@@ -12,6 +12,69 @@ above it.
 
 ## [Unreleased]
 
+### Added
+
+- `optix postclose --all-watchlist` emits `watchlist_quotes[]` for every
+  watchlist symbol (not just the ranked movers) with `prev_close`,
+  `regular_open`, `regular_close`, `after_hours_price`, explicitly named percent
+  fields (`change_vs_prev_close_pct`, `intraday_open_to_close_pct`,
+  `after_hours_pct`, `combined_pct`), `vol_ratio` against the prior 20 sessions,
+  and listing metadata (`name`, `market`, `exchange`, `country`, heuristic
+  `is_adr`); symbols without data are listed in `watchlist_missing[]` (#222).
+- `optix pulse` adds the Nasdaq Composite (`IXIC`) to the intraday and postclose
+  views and gold (`GOLD`, `GC=F`) to the premarket, intraday and postclose views,
+  and `--with-sectors` adds `sectors[]` for the 11 SPDR sector ETFs; a sector
+  that fails to fetch is reported in `missing[]` (#222).
+- `pulse` and `postclose` JSON (and `/api/intel/pulse`) carry a top-level
+  `calendar` (`today_et`, `is_trading_day`, `is_early_close`, `early_close_et`,
+  `holiday_name`, `last_trading_day`, `next_trading_day`) so a weekend or holiday
+  run is not mistaken for a fresh close (#222).
+- `optix postclose --fresh-only` drops stale earnings reports;
+  `earnings.upcoming_earnings[]` lists scheduled reports for the next 5 trading
+  days (`--upcoming-days`), NYSE-calendar aware; earnings rows gain best-effort
+  `revenue_estimate` / `revenue_reported` together with `revenue_currency` — the
+  issuer's reporting currency, which for ADRs is not USD (#222).
+- `optix postclose --with-pulse --with-sectors` aggregates a full close brief in
+  one command (`pulse`, `sectors[]` + `sectors_missing[]` for the last completed
+  session; a mid-session run warns that the `pulse` block is the live market
+  while the rest is the previous close), and `--render-charts <dir>` writes `sectors_overview.png` and
+  `watchlist_movers.png` with the local Python's matplotlib (#222).
+
+### Fixed
+
+- Postclose movers reported the wrong day change: the 16:00 ET 5-minute bar —
+  the first after-hours bar — was counted as the regular close, for both the
+  current and the previous session. On 2026-12-18 that turned MU's official
+  −6.22% into −2.72%. Closes now come from official unadjusted daily bars and
+  5-minute bars only supply the after-hours price; when the daily series is
+  unavailable the 5-minute fallback uses the corrected session boundary and is
+  labeled `basis: "approx"` with a warning (#222).
+- Postclose movers, watchlist quotes and the postclose sector card describe the
+  last completed regular session; a run during market hours no longer mixes the
+  still-forming session into "close" figures, and early-close days use the
+  13:00 ET boundary (#222).
+- A failed 5-minute fetch no longer discards postclose data: official daily
+  closes are still reported and only the after-hours price is absent (#222).
+- `pulse` `change` / `change_pct` are now measured against the previous official
+  regular-session close. They were measured against yfinance's
+  `fast_info.previous_close`, which is the previous day's last extended-hours
+  print for anything that trades outside regular hours — e.g. XLK showed +3.23%
+  against an official +1.69%, and gold futures −0.43% against −1.59%. The same
+  quote path feeds the premarket overnight chain and implied open, the event-day
+  repricing baseline and the shock regime sensors, so their change figures move
+  to the official reference too (#222).
+
+### Changed
+
+- Postclose mover `volume` is now the session's official daily volume (regular
+  session); it used to be the sum of the 5-minute regular and after-hours bars.
+  `regular_pct` keeps its name and now equals `change_vs_prev_close_pct` (#222).
+- `--fresh-only` also removes stale earnings events from the postclose timeline,
+  which is built from the same reports (#222).
+- The NYSE holiday / early-close table moved from `internal/intel` to
+  `internal/intelshared` (now with holiday names and next/previous trading-day
+  helpers) so planes that cannot import `intel` share one calendar (#222).
+
 ## [0.16.1] - 2026-09-09
 
 ### Fixed

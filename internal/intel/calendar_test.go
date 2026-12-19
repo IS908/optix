@@ -56,24 +56,58 @@ func TestEarlyClose(t *testing.T) {
 	}
 }
 
-// 钉死表完整性：2028 的 1/1 落周六且 NYSE 不补休，故整日休市为 9 个。
-func TestCalendarCompleteness(t *testing.T) {
-	counts := map[int]map[dayRule]int{2026: {}, 2027: {}, 2028: {}}
-	for date, rule := range nyseCalendar {
-		d, err := time.Parse("2006-01-02", date)
-		if err != nil {
-			t.Fatalf("bad calendar key %q", date)
-		}
-		counts[d.Year()][rule]++
+// 表完整性测试随表下沉到 intelshared（calendar_test.go）。此处钉 CalendarAt 的
+// 语义：周末/假日不是交易日、last_trading_day 指最近已收盘的常规时段。
+func TestCalendarAt(t *testing.T) {
+	cases := []struct {
+		name                    string
+		at                      time.Time
+		today                   string
+		trading, early          bool
+		earlyClose, holiday     string
+		lastTrading, nextTradng string
+	}{
+		{"friday after close", dET(2026, 12, 18, 22, 30), "2026-12-18", true, false, "", "", "2026-12-18", "2026-12-21"},
+		{"friday intraday", dET(2026, 12, 18, 11, 0), "2026-12-18", true, false, "", "", "2026-12-17", "2026-12-21"},
+		{"friday at the close bell", dET(2026, 12, 18, 16, 0), "2026-12-18", true, false, "", "", "2026-12-18", "2026-12-21"},
+		{"saturday", dET(2026, 12, 19, 9, 0), "2026-12-19", false, false, "", "", "2026-12-18", "2026-12-21"},
+		{"christmas eve half day before 13:00", dET(2026, 12, 24, 12, 59), "2026-12-24", true, true, "13:00", "Christmas Eve", "2026-12-23", "2026-12-28"},
+		{"christmas eve half day after 13:00", dET(2026, 12, 24, 13, 0), "2026-12-24", true, true, "13:00", "Christmas Eve", "2026-12-24", "2026-12-28"},
+		{"christmas day holiday", dET(2026, 12, 25, 10, 0), "2026-12-25", false, false, "", "Christmas Day", "2026-12-24", "2026-12-28"},
+		{"thanksgiving", dET(2026, 11, 26, 10, 0), "2026-11-26", false, false, "", "Thanksgiving Day", "2026-11-25", "2026-11-27"},
 	}
-	if counts[2026][ruleHoliday] != 10 || counts[2027][ruleHoliday] != 10 || counts[2028][ruleHoliday] != 9 {
-		t.Errorf("holidays: 2026=%d 2027=%d 2028=%d, want 10/10/9",
-			counts[2026][ruleHoliday], counts[2027][ruleHoliday], counts[2028][ruleHoliday])
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := CalendarAt(c.at)
+			if got.TodayET != c.today || got.IsTradingDay != c.trading || got.IsEarlyClose != c.early {
+				t.Fatalf("today/trading/early = %s/%v/%v, want %s/%v/%v", got.TodayET, got.IsTradingDay, got.IsEarlyClose, c.today, c.trading, c.early)
+			}
+			if deref(got.EarlyCloseET) != c.earlyClose || deref(got.HolidayName) != c.holiday {
+				t.Fatalf("early_close_et/holiday = %q/%q, want %q/%q", deref(got.EarlyCloseET), deref(got.HolidayName), c.earlyClose, c.holiday)
+			}
+			if (got.EarlyCloseET == nil) != (c.earlyClose == "") || (got.HolidayName == nil) != (c.holiday == "") {
+				t.Fatalf("nil-ness mismatch: %+v", got)
+			}
+			if got.LastTradingDay != c.lastTrading || got.NextTradingDay != c.nextTradng {
+				t.Fatalf("last/next = %s/%s, want %s/%s", got.LastTradingDay, got.NextTradingDay, c.lastTrading, c.nextTradng)
+			}
+		})
 	}
-	if counts[2026][ruleEarlyClose] != 2 || counts[2027][ruleEarlyClose] != 1 || counts[2028][ruleEarlyClose] != 2 {
-		t.Errorf("half days: 2026=%d 2027=%d 2028=%d, want 2/1/2",
-			counts[2026][ruleEarlyClose], counts[2027][ruleEarlyClose], counts[2028][ruleEarlyClose])
+}
+
+// UTC 输入必须按 ET 日历日判定：周六 02:00 UTC 仍是周五晚上的 ET。
+func TestCalendarAtUsesETDate(t *testing.T) {
+	got := CalendarAt(time.Date(2026, 12, 19, 2, 0, 0, 0, time.UTC))
+	if got.TodayET != "2026-12-18" || !got.IsTradingDay || got.LastTradingDay != "2026-12-18" {
+		t.Fatalf("got %+v", got)
 	}
+}
+
+func deref(s *string) string {
+	if s == nil {
+		return ""
+	}
+	return *s
 }
 
 func TestCalendarStale(t *testing.T) {

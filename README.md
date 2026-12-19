@@ -178,13 +178,13 @@ optix/
 | `./bin/optix intel status` | Market Intel clock state and resolved view |
 | `./bin/optix intel read\|narrative\|judge\|reconcile` | Judgment journal workflow for intraday hypotheses and reconciliation |
 | `./bin/optix premarket [--format json]` | M4 premarket bundle: overnight chain, gap-fill stats, movers, sentiment |
-| `./bin/optix postclose [--format json]` | M5 postclose bundle: earnings, timeline, read-across, after-hours movers |
+| `./bin/optix postclose [--all-watchlist] [--with-pulse] [--with-sectors] [--fresh-only] [--render-charts DIR] [--format json]` | M5 postclose bundle: earnings (+ upcoming), timeline, read-across, after-hours movers, trading calendar; optional full-watchlist quotes (official closes, explicit pct bases, vol ratio, exchange/ADR), pulse, sector ETFs and PNG charts |
 | `./bin/optix event [--format json]` | M6 event-day bundle: rates path, FOMC diff, event patterns, sensitivity |
 | `./bin/optix shock [--format json]` | M7 shock bundle: regime trigger, fingerprint, analogs, liquidity |
 | `./bin/optix watch list` | List watchlist symbols |
 | `./bin/optix watch add <SYMBOL>` | Add symbol to watchlist |
 | `./bin/optix watch remove <SYMBOL>` | Remove symbol from watchlist |
-| `./bin/optix pulse [--view premarket\|intraday\|postclose\|event\|shock]` | Multi-asset market snapshot (indices/futures/yields/vol/FX, no IBKR required; exposes per-asset `source` + `basis_note`) |
+| `./bin/optix pulse [--view premarket\|intraday\|postclose\|event\|shock] [--with-sectors]` | Multi-asset market snapshot (indices incl. Nasdaq Composite, futures, gold, yields, vol, FX; no IBKR required; per-asset `source` + `basis_note`; top-level trading `calendar`; `--with-sectors` adds the 11 SPDR sector ETFs) |
 | `./bin/optix server` | Start web UI server |
 
 ### Web UI

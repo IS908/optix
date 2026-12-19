@@ -69,11 +69,24 @@ func (staticPostcloseSource) Earnings(context.Context, []string, int) (map[strin
 	}, nil
 }
 
+func (staticPostcloseSource) DailyBars(context.Context, []string) (map[string][]marketdata.DailyBar, error) {
+	return map[string][]marketdata.DailyBar{
+		"AAPL": {
+			{Date: "2026-06-11", Open: 99, Close: 100, Volume: 1000},
+			{Date: "2026-06-12", Open: 101, Close: 105, Volume: 1000},
+		},
+	}, nil
+}
+
+func (staticPostcloseSource) SymbolMeta(context.Context, []string) (map[string]marketdata.SymbolMeta, error) {
+	return map[string]marketdata.SymbolMeta{}, nil
+}
+
 func (staticPostcloseSource) PostcloseBars(context.Context, []string, int) (map[string][]model.OHLCV, error) {
 	loc := postcloseNY()
 	return map[string][]model.OHLCV{
 		"AAPL": {
-			{Timestamp: time.Date(2026, 6, 11, 16, 0, 0, 0, loc).UTC(), Close: 100, Volume: 1000},
+			{Timestamp: time.Date(2026, 6, 11, 15, 55, 0, 0, loc).UTC(), Close: 100, Volume: 1000},
 			{Timestamp: time.Date(2026, 6, 12, 15, 55, 0, 0, loc).UTC(), Close: 105, Volume: 1000},
 			{Timestamp: time.Date(2026, 6, 12, 18, 0, 0, 0, loc).UTC(), Close: 110, Volume: 1000},
 		},

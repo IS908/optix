@@ -35,3 +35,11 @@ func (a *marketAdapter) PostcloseBars(ctx context.Context, symbols []string, day
 	}
 	return marketdata.RawBatchBars(ctx, a.pythonBin, symbols, "5m", period)
 }
+
+func (a *marketAdapter) DailyBars(ctx context.Context, symbols []string) (map[string][]marketdata.DailyBar, error) {
+	return marketdata.RawDailyBars(ctx, a.pythonBin, symbols, marketdata.DailyBarsPeriod)
+}
+
+func (a *marketAdapter) SymbolMeta(ctx context.Context, symbols []string) (map[string]marketdata.SymbolMeta, error) {
+	return marketdata.RawSymbolMeta(ctx, a.pythonBin, symbols)
+}

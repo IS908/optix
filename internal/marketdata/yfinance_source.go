@@ -25,10 +25,12 @@ var yahooAssets = map[string]yahooAsset{
 	// 指数现货
 	"SPX": {symbol: "^GSPC", label: "SPX", basis: BasisDelayed},
 	"NDX": {symbol: "^NDX", label: "NDX", basis: BasisDelayed},
-	"DJI": {symbol: "^DJI", label: "DJI", basis: BasisDelayed},
-	"SOX": {symbol: "^SOX", label: "SOX", basis: BasisDelayed},
-	"RTY": {symbol: "^RUT", label: "RTY", basis: BasisDelayed},
-	"VIX": {symbol: "^VIX", label: "VIX", basis: BasisDelayed},
+	// 纳指综合：收盘简报的「三大指数」口径用的是 Composite，不是 NDX（#222）。
+	"IXIC": {symbol: "^IXIC", label: "纳指综合", basis: BasisDelayed},
+	"DJI":  {symbol: "^DJI", label: "DJI", basis: BasisDelayed},
+	"SOX":  {symbol: "^SOX", label: "SOX", basis: BasisDelayed},
+	"RTY":  {symbol: "^RUT", label: "RTY", basis: BasisDelayed},
+	"VIX":  {symbol: "^VIX", label: "VIX", basis: BasisDelayed},
 	// 期货（Yahoo 免费携带 CME 延迟）
 	"ES":    {symbol: "ES=F", label: "ES (S&P fut)", basis: BasisDelayed},
 	"NQ":    {symbol: "NQ=F", label: "NQ (Nasdaq fut)", basis: BasisDelayed},
@@ -36,7 +38,7 @@ var yahooAssets = map[string]yahooAsset{
 	"RTY_F": {symbol: "RTY=F", label: "RTY (Russell fut)", basis: BasisDelayed},
 	"WTI":   {symbol: "CL=F", label: "WTI", basis: BasisDelayed},
 	"BRENT": {symbol: "BZ=F", label: "Brent", basis: BasisDelayed},
-	"GOLD":  {symbol: "GC=F", label: "黄金", basis: BasisDelayed},
+	"GOLD":  {symbol: "GC=F", label: "黄金 (GC=F 期货)", basis: BasisDelayed},
 	"US2Y":  {symbol: "2YY=F", label: "US 2Y", basis: BasisDelayed},
 	// 收益率指数（Yahoo fast_info + chart API 实测：^TNX/^FVX/^IRX 直接返回百分数形式的收益率，
 	// 如 ^TNX=4.467、^FVX=4.19、^IRX=3.62，CBOE ×10 惯例在此不适用；无需缩放，直接使用原值 → approx）

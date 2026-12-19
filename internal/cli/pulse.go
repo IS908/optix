@@ -6,20 +6,23 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/IS908/optix/internal/datastore/sqlite"
 	"github.com/IS908/optix/internal/intel"
+	"github.com/IS908/optix/internal/intelshared"
 	"github.com/IS908/optix/internal/marketdata"
 	"github.com/spf13/cobra"
 )
 
 func newPulseCmd() *cobra.Command {
 	var (
-		viewFlag  string
-		format    string
-		withSpark bool
-		strict    bool
+		viewFlag    string
+		format      string
+		withSpark   bool
+		withSectors bool
+		strict      bool
 	)
 	cmd := &cobra.Command{
 		Use:   "pulse",
@@ -38,10 +41,17 @@ basis (delayed / approx / frozen), source and basis_note are labeled per
 asset. M1 intentionally keeps FRED/CBOE official historical feeds out of the
 30s Pulse loop; yield and proxy rows say when they are yfinance approximations.
 Assets that fail to fetch are listed in missing[] without failing the whole
-snapshot.`,
+snapshot.
+
+JSON always carries a top-level calendar (today_et, is_trading_day,
+is_early_close, holiday_name, last_trading_day, next_trading_day) so a
+weekend/holiday run is not mistaken for a fresh close. --with-sectors adds
+sectors[] — the 11 SPDR sector ETFs with price and change vs the previous
+official close; a sector that fails to fetch is listed in missing[].`,
 		Example: `  optix pulse
   optix pulse --view premarket --format json
-  optix pulse --format json --with-sparkline`,
+  optix pulse --format json --with-sparkline
+  optix pulse --view postclose --with-sectors --format json`,
 		RunE: func(_ *cobra.Command, _ []string) error {
 			if err := validateOutputFormat(format); err != nil {
 				return err
@@ -87,7 +97,21 @@ snapshot.`,
 
 			// --with-sparkline is JSON-only; skip the bars subprocess in text mode.
 			withSpark = withSpark && format == "json"
+			now := time.Now()
+			// 行业 ETF 是独立的一次 yfinance 往返，与快照并行取。
+			var (
+				sectors   marketdata.SectorSnapshot
+				sectorsWG sync.WaitGroup
+			)
+			if withSectors {
+				sectorsWG.Add(1)
+				go func() {
+					defer sectorsWG.Done()
+					sectors = marketdata.FetchSectorSnapshot(ctx, pythonBin, now, marketdata.SectorsLatest)
+				}()
+			}
 			snap, err := svc.Snapshot(ctx, view, withSpark)
+			sectorsWG.Wait()
 			if err != nil {
 				return cliExit(fmt.Errorf("pulse snapshot: %w", err), exitGenericErr)
 			}
@@ -103,15 +127,25 @@ snapshot.`,
 			if format == "json" {
 				enc := json.NewEncoder(os.Stdout)
 				enc.SetIndent("", "  ")
-				return enc.Encode(intel.ToPulseDTO(snap, inferred))
+				dto := intel.ToPulseDTO(snap, inferred, now)
+				if withSectors {
+					dto = dto.WithSectors(sectors)
+				}
+				return enc.Encode(dto)
 			}
 			renderPulseText(snap, inferred)
+			renderCalendarText(intel.CalendarAt(now))
+			if withSectors {
+				fmt.Println()
+				renderSectorsText(sectors)
+			}
 			return nil
 		},
 	}
 	cmd.Flags().StringVar(&viewFlag, "view", "", "View: premarket|intraday|postclose|event|shock (default: clock-inferred)")
 	cmd.Flags().StringVar(&format, "format", "text", "Output format: text | json")
 	cmd.Flags().BoolVar(&withSpark, "with-sparkline", false, "Fetch 5m sparkline bars and include spark[] in JSON output (JSON only; ignored by text renderer)")
+	cmd.Flags().BoolVar(&withSectors, "with-sectors", false, "Add the 11 SPDR sector ETFs (XLK XLY XLC XLE XLF XLI XLV XLP XLU XLRE XLB): price + change vs previous official close; failures go to missing[]")
 	cmd.Flags().BoolVar(&strict, "strict", false, "Exit non-zero when no asset data is available")
 	return cmd
 }
@@ -147,4 +181,19 @@ func renderPulseText(snap *marketdata.PulseSnapshot, inferred bool) {
 			fmt.Printf("⚠ %s\n", w)
 		}
 	}
+}
+
+// renderCalendarText：一行交易日历状态。非交易日显式提示快照是上一时段的定格值。
+func renderCalendarText(cal intelshared.CalendarDTO) {
+	if cal.IsTradingDay {
+		fmt.Printf("\ncalendar: %s (ET) 交易日%s · 最近收盘 %s · 下一交易日 %s\n",
+			cal.TodayET, earlyCloseMark(cal), cal.LastTradingDay, cal.NextTradingDay)
+		return
+	}
+	holiday := ""
+	if cal.HolidayName != nil {
+		holiday = "（" + *cal.HolidayName + "）"
+	}
+	fmt.Printf("\ncalendar: ⚠ %s (ET) 非交易日%s — 快照为 %s 收盘定格值 · 下一交易日 %s\n",
+		cal.TodayET, holiday, cal.LastTradingDay, cal.NextTradingDay)
 }

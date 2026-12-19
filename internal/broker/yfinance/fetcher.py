@@ -6,6 +6,8 @@ Usage:
     python fetcher.py bars AAPL 1d 365
     python fetcher.py option_chain AAPL [YYYYMMDD]
     python fetcher.py earnings_dates AAPL,NVDA [LIMIT]
+    python fetcher.py daily_bars AAPL,NVDA [PERIOD]
+    python fetcher.py symbol_meta AAPL,NVDA
 
 Outputs JSON to stdout. Errors go to stderr with non-zero exit code.
 """
@@ -209,6 +211,29 @@ def fetch_option_chain(symbol: str, expiration: str = "") -> dict:
     return {"underlying": symbol, "expirations": expirations_out}
 
 
+def _official_previous_close(fi) -> float:
+    """Previous REGULAR-session close for change/change_pct.
+
+    yfinance's fast_info.previous_close is built from 1h pre/post bars, so for
+    anything that trades outside the regular session (stocks, ETFs, futures) it
+    is the prior day's last extended-hours print, not the official close — the
+    resulting change_pct disagrees with every exchange/vendor figure (#222:
+    XLK showed +3.23% against an official +1.69%). regular_market_previous_close
+    comes from daily bars and is the conventional reference; fall back to the
+    extended-hours value only when the official one is unavailable.
+    """
+    try:
+        prev = _safe_float(getattr(fi, "regular_market_previous_close", None))
+    except Exception:
+        prev = 0.0
+    if prev > 0:
+        return prev
+    try:
+        return _safe_float(getattr(fi, "previous_close", None))
+    except Exception:
+        return 0.0
+
+
 def fetch_batch_quotes(symbols: list) -> dict:
     """One process, N symbols. Failures are ABSENT from the result (not errors),
     matching the Go side's missing-not-error contract."""
@@ -218,7 +243,7 @@ def fetch_batch_quotes(symbols: list) -> dict:
         try:
             fi = yf.Ticker(sym).fast_info
             price = _safe_float(getattr(fi, "last_price", None))
-            prev = _safe_float(getattr(fi, "previous_close", None))
+            prev = _official_previous_close(fi)
             if price <= 0:
                 continue
             change = price - prev if prev > 0 else 0.0
@@ -266,14 +291,192 @@ def fetch_batch_bars(symbols: list, interval: str, period: str) -> dict:
     return out
 
 
+def fetch_daily_bars(symbols: list, period: str = "3mo") -> dict:
+    """Official (unadjusted) daily bars via one yf.download call.
+
+    Returns {sym: [{date, open, high, low, close, volume}, ...]} oldest first;
+    failed symbols are absent. auto_adjust=False on purpose: the change a
+    reader expects is against the UNADJUSTED previous close (what exchanges
+    and quote vendors print), not a dividend-adjusted series.
+    """
+    import yfinance as yf
+    import pandas as pd
+    df = yf.download(
+        " ".join(symbols), interval="1d", period=period,
+        group_by="ticker", progress=False, auto_adjust=False, threads=True,
+    )
+    out = {}
+    for sym in symbols:
+        try:
+            sub = df[sym] if isinstance(df.columns, pd.MultiIndex) else df
+            rows = []
+            for ts, r in sub.iterrows():
+                close = _safe_float(r.get("Close"))
+                if close <= 0:
+                    continue
+                rows.append({
+                    "date": ts.strftime("%Y-%m-%d"),
+                    "open": _safe_float(r.get("Open")),
+                    "high": _safe_float(r.get("High")),
+                    "low": _safe_float(r.get("Low")),
+                    "close": close,
+                    "volume": _safe_int(r.get("Volume")),
+                })
+            if rows:
+                out[sym] = rows
+        except Exception:
+            continue
+    return out
+
+
+def _symbol_meta(sym: str) -> dict:
+    import yfinance as yf
+    info = yf.Ticker(sym).info or {}
+
+    def text(key):
+        v = info.get(key)
+        return v.strip() if isinstance(v, str) and v.strip() else None
+
+    return {
+        "symbol": sym,
+        "name": text("longName") or text("shortName"),
+        "quote_type": text("quoteType"),
+        "market": text("market"),
+        "exchange": text("fullExchangeName") or text("exchange"),
+        "country": text("country"),
+        "currency": text("currency"),
+        "financial_currency": text("financialCurrency"),
+    }
+
+
+def fetch_symbol_meta(symbols: list) -> dict:
+    """Listing metadata (name / exchange / market / issuer country) per symbol.
+
+    Failed symbols are absent. Static-ish data, fetched concurrently because
+    each Ticker.info is its own HTTP round trip.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    def one(sym):
+        try:
+            return sym, _symbol_meta(sym)
+        except Exception:
+            return sym, None
+
+    out = {}
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for sym, meta in pool.map(one, symbols):
+            if meta and any(v for k, v in meta.items() if k != "symbol"):
+                out[sym] = meta
+    return out
+
+
+# Only rows inside this window around "now" get the (extra HTTP) revenue
+# lookups; older history rows are never shown by the postclose view.
+_REVENUE_LOOKUP_WINDOW = timedelta(days=45)
+_REVENUE_ROW_LABELS = ("Total Revenue", "Operating Revenue")
+
+
+def _calendar_revenue_estimate(ticker):
+    """(earnings_date, revenue_average) for the NEXT scheduled report, or None."""
+    try:
+        cal = ticker.calendar or {}
+    except Exception:
+        return None
+    dates = cal.get("Earnings Date") or []
+    avg = _optional_float(cal.get("Revenue Average"))
+    if not dates or avg is None:
+        return None
+    return dates[0], avg
+
+
+def _reported_revenues(ticker):
+    """[(period_end_date, revenue), ...] newest first from the quarterly income
+    statement, or [] when unavailable."""
+    try:
+        stmt = ticker.quarterly_income_stmt
+    except Exception:
+        return []
+    if stmt is None or getattr(stmt, "empty", True):
+        return []
+    for label in _REVENUE_ROW_LABELS:
+        if label in stmt.index:
+            out = []
+            for period_end, value in stmt.loc[label].items():
+                rev = _optional_float(value)
+                if rev is not None:
+                    out.append((period_end.date(), rev))
+            return sorted(out, reverse=True)
+    return []
+
+
+def _attach_revenue(ticker, rows: list, event_dates: list, now) -> None:
+    """Best-effort revenue_estimate (upcoming) / revenue_reported (reported).
+
+    yfinance exposes a revenue consensus only for the NEXT report and reported
+    revenue only through the income statement, so a reported row never gets a
+    revenue_estimate and an upcoming row never gets a revenue_reported. Each
+    lookup is skipped unless a row inside the window needs it. Every attached
+    figure also gets revenue_currency (the issuer's reporting currency).
+    """
+    upcoming = [i for i, r in enumerate(rows)
+                if r["eps_reported"] is None and now <= event_dates[i] <= now + _REVENUE_LOOKUP_WINDOW]
+    reported = [i for i, r in enumerate(rows)
+                if r["eps_reported"] is not None and now - _REVENUE_LOOKUP_WINDOW <= event_dates[i] <= now]
+    attached = []
+    if upcoming:
+        est = _calendar_revenue_estimate(ticker)
+        if est is not None:
+            cal_date, avg = est
+            for i in upcoming:
+                # The calendar date and the earnings_dates row describe the same
+                # report when they are within a few days of each other.
+                if abs((event_dates[i].date() - cal_date).days) <= 3:
+                    rows[i]["revenue_estimate"] = avg
+                    attached.append(i)
+    if reported:
+        revenues = _reported_revenues(ticker)
+        for i in reported:
+            event_day = event_dates[i].date()
+            for period_end, rev in revenues:
+                # The fiscal quarter a report covers ended shortly before it:
+                # newest period end before the event, at most ~100 days back
+                # (older means the statement has not caught up yet).
+                gap = (event_day - period_end).days
+                if 0 < gap <= 100:
+                    rows[i]["revenue_reported"] = rev
+                    attached.append(i)
+                    break
+    if attached:
+        # Revenue is in the issuer's REPORTING currency (TWD for TSM, KRW for SK
+        # hynix, CNY for BABA), not necessarily the USD the share price is
+        # quoted in. Label it, or a reader takes 1.7e12 TWD for dollars. None =
+        # Yahoo did not say; the Go side then labels it "unknown", never USD.
+        # (EPS has no currency label from Yahoo and varies by issuer.)
+        currency = _financial_currency(ticker)
+        for i in attached:
+            rows[i]["revenue_currency"] = currency
+
+
+def _financial_currency(ticker):
+    try:
+        value = (ticker.info or {}).get("financialCurrency")
+    except Exception:
+        return None
+    return value.strip().upper() if isinstance(value, str) and value.strip() else None
+
+
 def fetch_earnings_dates(symbols: list, limit: int = 12) -> dict:
     """Fetch yfinance earnings-date rows for symbols.
 
     Returns {sym: [{symbol,event_time,timing,eps_estimate,eps_reported,
-    eps_surprise_pct}, ...]}. Missing/unavailable symbols return an empty list.
+    eps_surprise_pct,revenue_estimate,revenue_reported,revenue_currency}, ...]}.
+    Missing/unavailable symbols return an empty list. Revenue fields are
+    best-effort (see _attach_revenue) and null when yfinance has no figure.
     """
     import yfinance as yf
 
+    now = datetime.now(timezone.utc)
     out = {}
     for sym in symbols:
         rows = []
@@ -281,18 +484,27 @@ def fetch_earnings_dates(symbols: list, limit: int = 12) -> dict:
             ticker = yf.Ticker(sym)
             df = ticker.get_earnings_dates(limit=limit)
             if df is not None and not df.empty:
+                event_dates = []
                 for ts, r in df.iterrows():
-                    event_time = ts.to_pydatetime().astimezone(timezone.utc).isoformat()
+                    event_dt = ts.to_pydatetime().astimezone(timezone.utc)
                     hour = ts.to_pydatetime().hour
                     timing = "postmarket" if hour >= 16 else "premarket" if hour < 9 else "unknown"
+                    event_dates.append(event_dt)
                     rows.append({
                         "symbol": sym,
-                        "event_time": event_time,
+                        "event_time": event_dt.isoformat(),
                         "timing": timing,
                         "eps_estimate": _optional_float(r.get("EPS Estimate")),
                         "eps_reported": _optional_float(r.get("Reported EPS")),
                         "eps_surprise_pct": _optional_float(r.get("Surprise(%)")),
+                        "revenue_estimate": None,
+                        "revenue_reported": None,
+                        "revenue_currency": None,
                     })
+                try:
+                    _attach_revenue(ticker, rows, event_dates, now)
+                except Exception:
+                    pass  # revenue is an enrichment; never lose the EPS rows over it
         except Exception:
             rows = []
         out[sym] = rows
@@ -301,7 +513,7 @@ def fetch_earnings_dates(symbols: list, limit: int = 12) -> dict:
 
 def main():
     if len(sys.argv) < 3:
-        print("Usage: fetcher.py <quote|bars|option_chain|batch_quotes|batch_bars|earnings_dates> <SYMBOL[,SYMBOL...]> [args...]", file=sys.stderr)
+        print("Usage: fetcher.py <quote|bars|option_chain|batch_quotes|batch_bars|daily_bars|symbol_meta|earnings_dates> <SYMBOL[,SYMBOL...]> [args...]", file=sys.stderr)
         sys.exit(1)
 
     _ensure_yfinance()
@@ -326,6 +538,11 @@ def main():
             interval = sys.argv[3] if len(sys.argv) > 3 else "5m"
             period = sys.argv[4] if len(sys.argv) > 4 else "1d"
             result = fetch_batch_bars([s for s in symbol.split(",") if s], interval, period)
+        elif command == "daily_bars":
+            period = sys.argv[3] if len(sys.argv) > 3 else "3mo"
+            result = fetch_daily_bars([s for s in symbol.split(",") if s], period)
+        elif command == "symbol_meta":
+            result = fetch_symbol_meta([s for s in symbol.split(",") if s])
         elif command == "earnings_dates":
             limit = int(sys.argv[3]) if len(sys.argv) > 3 else 12
             result = fetch_earnings_dates([s for s in symbol.split(",") if s], limit)

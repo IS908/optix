@@ -19,9 +19,70 @@ import (
 
 const chainClientID = 9
 
-// chainSpotTimeout bounds the spot quote the strike window is centred on. When
-// it expires the chain is still returned, untrimmed, with a warning.
+// chainSpotTimeout bounds how long the command waits for the spot quote the
+// strike window is centred on. When it expires the chain is still returned,
+// untrimmed, with a warning.
 const chainSpotTimeout = 10 * time.Second
+
+// spotDrainGrace: after cancelling the spot quote, how long to wait for its
+// request to unwind before the caller disconnects the broker underneath it.
+const spotDrainGrace = 2 * time.Second
+
+// chainSource is the slice of broker.Broker the chain command reads from.
+type chainSource interface {
+	GetQuote(ctx context.Context, symbol string) (*model.StockQuote, error)
+	GetOptionChain(ctx context.Context, underlying string, expiration string) (*model.OptionChain, error)
+}
+
+// fetchChainWithSpot fetches the chain and, when needSpot is set, the
+// underlying quote the strike window is centred on — in parallel, because
+// GetOptionChain does not report the underlying price and a broker quote can
+// take seconds. The quote is best-effort: on failure or timeout it is nil (the
+// view then returns every strike with a warning); only a chain failure is an
+// error. It never returns while the quote request is still running unless that
+// request ignored its cancellation for spotDrainGrace, so the caller can
+// disconnect the broker safely.
+func fetchChainWithSpot(ctx context.Context, src chainSource, symbol, expiry string, needSpot bool, timeout time.Duration) (*model.OptionChain, *model.StockQuote, error) {
+	if !needSpot {
+		chain, err := src.GetOptionChain(ctx, symbol, expiry)
+		return chain, nil, err
+	}
+	spotCtx, cancelSpot := context.WithTimeout(ctx, timeout)
+	defer cancelSpot()
+	spotCh := make(chan *model.StockQuote, 1)
+	go func() {
+		q, err := src.GetQuote(spotCtx, symbol)
+		if err != nil {
+			q = nil
+		}
+		spotCh <- q
+	}()
+	// abandon cancels the quote and gives it a moment to unwind.
+	abandon := func() {
+		cancelSpot()
+		select {
+		case <-spotCh:
+		case <-time.After(spotDrainGrace):
+		}
+	}
+
+	chain, err := src.GetOptionChain(ctx, symbol, expiry)
+	if err != nil {
+		abandon()
+		return nil, nil, err
+	}
+	if chain != nil && usablePrice(chain.UnderlyingPrice) {
+		abandon() // the chain already carries its own price
+		return chain, nil, nil
+	}
+	select {
+	case q := <-spotCh:
+		return chain, q, nil
+	case <-spotCtx.Done():
+		abandon()
+		return chain, nil, nil
+	}
+}
 
 func newChainCmd() *cobra.Command {
 	var expiry string
@@ -48,8 +109,10 @@ bounds, applied) plus strikes_total / strikes_returned; text prints a
 "Strikes:" line. If the underlying price cannot be determined the window is
 not applied, every strike is returned and a warning says so.
 
-Trimming only shortens the output: the broker still fetches the whole chain, so
-the command takes as long as before.`,
+Trimming only shortens the output: the broker still fetches the whole chain.
+A window also needs the underlying price, so the default costs one extra quote
+fetched alongside the chain — about 5s on IBKR, about 0.5s on the Yahoo
+fallback. --all-strikes needs no quote and skips it.`,
 		Example: `  optix chain AAPL --expiry 2026-07-17
   optix chain AAPL --expiry 2026-07-17 --right P --moneyness 10 --format json
   optix chain AAPL --expiry 2026-07-17 --strikes 8
@@ -63,6 +126,7 @@ the command takes as long as before.`,
 			}
 			format = strings.ToLower(format)
 			wf.moneynessSet = cmd.Flags().Changed("moneyness")
+			wf.strikesSet = cmd.Flags().Changed("strikes")
 			filter, err := resolveChainFilter(wf)
 			if err != nil {
 				return err
@@ -87,26 +151,7 @@ the command takes as long as before.`,
 			RegisterBrokerCleanup(b)
 			fmt.Fprintln(os.Stderr, b.SourceBanner())
 
-			// The window is centred on spot, and GetOptionChain does not report
-			// the underlying price — so a quote is fetched alongside the chain
-			// (in parallel: an off-hours IBKR quote alone takes ~5s). Skipped for
-			// --all-strikes, which needs no spot.
-			spotCh := make(chan *model.StockQuote, 1)
-			if filter.Mode == chainModeAll {
-				spotCh <- nil
-			} else {
-				spotCtx, cancelSpot := context.WithTimeout(ctx, chainSpotTimeout)
-				defer cancelSpot()
-				go func() {
-					q, qErr := b.GetQuote(spotCtx, symbol)
-					if qErr != nil {
-						q = nil // not fatal: the view returns every strike + a warning
-					}
-					spotCh <- q
-				}()
-			}
-
-			chain, err := b.GetOptionChain(ctx, symbol, expiryCompact)
+			chain, quote, err := fetchChainWithSpot(ctx, b, symbol, expiryCompact, filter.Mode != chainModeAll, chainSpotTimeout)
 			if err != nil {
 				var miss *broker.ErrExpiryNotAvailable
 				if errors.As(err, &miss) {
@@ -116,12 +161,6 @@ the command takes as long as before.`,
 				return cliExit(fmt.Errorf("fetch chain for %s: %w", symbol, err), exitIBKRUnreachable)
 			}
 
-			// A chain that already carries an underlying price needs no quote;
-			// otherwise wait for the one started above.
-			var quote *model.StockQuote
-			if chain == nil || chain.UnderlyingPrice <= 0 {
-				quote = <-spotCh
-			}
 			view := buildChainView(chain, filter, chainSpot(chain, quote))
 
 			if format == "json" {

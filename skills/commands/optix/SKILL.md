@@ -104,13 +104,18 @@ The JSON always records what was done — check it before concluding a strike
   window, at the top level (summed) and per expiration.
 - `warnings[]`: if the underlying price cannot be determined, the window is
   **not applied** — every strike is returned, `strike_window.applied` is false
-  and `spot` is null. A window is never guessed.
+  and `spot` is null. A window is never guessed. If an expiry has no strike
+  inside a moneyness window (very tight `--moneyness`, sparse chain, or spot
+  beyond the listed strikes), the single strike nearest spot is kept and a
+  warning names it — that strike is **outside** `low`–`high`.
 
 A strike outside the window is trimmed, not missing: re-run with a wider
-`--moneyness` or `--all-strikes`. The window is centred on the current quote, so
-in extended hours it follows the extended-hours price. Trimming shortens the
-output only — the whole chain is still fetched, and the default costs one extra
-quote (about 5s on IBKR outside market hours; `--all-strikes` skips it).
+`--moneyness` or `--all-strikes`. The window is centred on the broker's quote:
+on IBKR that is the latest trade, including extended hours; on the Yahoo
+fallback it is the regular-market price. Trimming shortens the output only — the
+whole chain is still fetched, and a window costs one extra quote fetched
+alongside it: about 5s on IBKR, about 0.5s on Yahoo. `--all-strikes` needs no
+quote and skips it.
 
 ### Validate one option contract quote with IBKR
 ```bash

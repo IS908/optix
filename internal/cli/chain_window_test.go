@@ -2,10 +2,15 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
+	"math"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/IS908/optix/pkg/model"
 )
@@ -45,7 +50,7 @@ func TestResolveChainFilter(t *testing.T) {
 	}{
 		{"default is ±15%", chainFlags{moneyness: DefaultChainMoneynessPct}, chainFilter{Mode: chainModeMoneyness, Pct: 15}},
 		{"explicit moneyness", chainFlags{moneyness: 7.5, moneynessSet: true}, chainFilter{Mode: chainModeMoneyness, Pct: 7.5}},
-		{"strikes replaces the default window", chainFlags{moneyness: DefaultChainMoneynessPct, strikes: 8}, chainFilter{Mode: chainModeStrikes, PerSide: 8}},
+		{"strikes replaces the default window", chainFlags{moneyness: DefaultChainMoneynessPct, strikes: 8, strikesSet: true}, chainFilter{Mode: chainModeStrikes, PerSide: 8}},
 		{"all strikes", chainFlags{moneyness: DefaultChainMoneynessPct, allStrikes: true}, chainFilter{Mode: chainModeAll}},
 		{"right P", chainFlags{moneyness: 15, right: "p"}, chainFilter{Mode: chainModeMoneyness, Pct: 15, Right: model.OptionTypePut}},
 		{"right call + all", chainFlags{moneyness: 15, allStrikes: true, right: "Call"}, chainFilter{Mode: chainModeAll, Right: model.OptionTypeCall}},
@@ -63,11 +68,14 @@ func TestResolveChainFilter(t *testing.T) {
 	}{
 		{"moneyness + strikes", chainFlags{moneyness: 10, moneynessSet: true, strikes: 5}, "mutually exclusive"},
 		{"moneyness + all", chainFlags{moneyness: 10, moneynessSet: true, allStrikes: true}, "mutually exclusive"},
-		{"strikes + all", chainFlags{moneyness: 15, strikes: 5, allStrikes: true}, "mutually exclusive"},
+		{"strikes + all", chainFlags{moneyness: 15, strikes: 5, strikesSet: true, allStrikes: true}, "mutually exclusive"},
 		{"zero moneyness", chainFlags{moneyness: 0, moneynessSet: true}, "--moneyness"},
 		{"negative moneyness", chainFlags{moneyness: -5, moneynessSet: true}, "--moneyness"},
 		{"moneyness over 100", chainFlags{moneyness: 101, moneynessSet: true}, "--moneyness"},
-		{"negative strikes", chainFlags{moneyness: 15, strikes: -1}, "--strikes"},
+		{"negative strikes", chainFlags{moneyness: 15, strikes: -1, strikesSet: true}, "--strikes"},
+		{"explicit zero strikes", chainFlags{moneyness: 15, strikes: 0, strikesSet: true}, "--strikes"},
+		{"NaN moneyness", chainFlags{moneyness: math.NaN(), moneynessSet: true}, "--moneyness"},
+		{"Inf moneyness", chainFlags{moneyness: math.Inf(1), moneynessSet: true}, "--moneyness"},
 		{"bad right", chainFlags{moneyness: 15, right: "X"}, "--right"},
 	}
 	for _, c := range bad {
@@ -78,7 +86,7 @@ func TestResolveChainFilter(t *testing.T) {
 }
 
 func TestBuildChainViewMoneynessWindow(t *testing.T) {
-	chain := windowChain()
+	chain, pristine := windowChain(), windowChain()
 	view := buildChainView(chain, chainFilter{Mode: chainModeMoneyness, Pct: 15}, spotRef{Price: 100, Basis: "last"})
 
 	// 100 ±15% = [85, 115], both bounds inclusive.
@@ -114,9 +122,10 @@ func TestBuildChainViewMoneynessWindow(t *testing.T) {
 	if view.Chain.UnderlyingPrice != 100 {
 		t.Fatalf("underlying price = %v", view.Chain.UnderlyingPrice)
 	}
-	// The input chain is untouched: other callers share full chains.
-	if len(chain.Expirations[0].Calls) != 21 || chain.UnderlyingPrice != 0 {
-		t.Fatalf("input chain was modified: %d calls, price %v", len(chain.Expirations[0].Calls), chain.UnderlyingPrice)
+	// The input chain is untouched, element for element: an in-place filter
+	// (out := quotes[:0]) would keep the lengths but overwrite the strikes.
+	if !reflect.DeepEqual(chain, pristine) {
+		t.Fatalf("input chain was modified")
 	}
 }
 
@@ -128,6 +137,47 @@ func TestBuildChainViewTightWindowKeepsNearestStrike(t *testing.T) {
 	}
 	if got := strikesOf(view.Chain.Expirations[1].Puts); !reflect.DeepEqual(got, []float64{97.5}) {
 		t.Fatalf("sparse expiry puts = %v, want 97.5", got)
+	}
+	// 100 and 97.5 are both outside 102.4 ±1% = [101.376, 103.424]: the reader
+	// must be told the strike shown is not inside the stated bounds.
+	if len(view.Warnings) != 2 || !strings.Contains(view.Warnings[0], "20270115") || !strings.Contains(view.Warnings[0], "nearest strike 100") ||
+		!strings.Contains(view.Warnings[1], "20270219") || !strings.Contains(view.Warnings[1], "97.5") {
+		t.Fatalf("warnings = %v", view.Warnings)
+	}
+}
+
+// Spot far outside every listed strike: same fallback, same warning.
+func TestBuildChainViewSpotOutsideStrikeRange(t *testing.T) {
+	chain := &model.OptionChain{Expirations: []model.OptionChainExpiry{{Expiration: "20270115",
+		Puts: []model.OptionQuote{{Strike: 50}, {Strike: 60}, {Strike: 70}}}}}
+	view := buildChainView(chain, chainFilter{Mode: chainModeMoneyness, Pct: 15}, spotRef{Price: 1000})
+	if got := strikesOf(view.Chain.Expirations[0].Puts); !reflect.DeepEqual(got, []float64{70}) {
+		t.Fatalf("puts = %v", got)
+	}
+	if len(view.Warnings) != 1 || !strings.Contains(view.Warnings[0], "outside [low, high]") {
+		t.Fatalf("warnings = %v", view.Warnings)
+	}
+	// strikes mode has no bounds to violate: the edge strikes, no warning.
+	edge := buildChainView(chain, chainFilter{Mode: chainModeStrikes, PerSide: 2}, spotRef{Price: 1000})
+	if got := strikesOf(edge.Chain.Expirations[0].Puts); !reflect.DeepEqual(got, []float64{60, 70}) || len(edge.Warnings) != 0 {
+		t.Fatalf("edge puts = %v warnings = %v", got, edge.Warnings)
+	}
+}
+
+// A non-finite spot must not reach the bounds (JSON cannot encode NaN/Inf).
+func TestBuildChainViewRejectsNonFiniteSpot(t *testing.T) {
+	for _, price := range []float64{math.NaN(), math.Inf(1), -5, 0} {
+		view := buildChainView(windowChain(), chainFilter{Mode: chainModeMoneyness, Pct: 15}, spotRef{Price: price, Basis: "last"})
+		if view.Window.Applied || view.Window.Spot != nil || view.Window.Low != nil || len(view.Warnings) != 1 {
+			t.Fatalf("spot %v: window = %+v warnings = %v", price, view.Window, view.Warnings)
+		}
+		var buf bytes.Buffer
+		if err := renderOptionChainJSON(&buf, view, ""); err != nil {
+			t.Fatalf("spot %v: JSON render failed: %v", price, err)
+		}
+	}
+	if got := chainSpot(&model.OptionChain{UnderlyingPrice: math.Inf(1)}, &model.StockQuote{Last: math.NaN(), Close: 98}); got != (spotRef{98, "close"}) {
+		t.Fatalf("chainSpot skipped to %+v", got)
 	}
 }
 
@@ -359,20 +409,131 @@ func TestChainCmdFlags(t *testing.T) {
 	}
 }
 
-// Bounds are rounded once and shared by the filter and the report, so float
-// noise neither leaks into the JSON nor drops a strike sitting on the bound.
+// Bounds are rounded once and shared by the filter and the report. The rounding
+// is what keeps a strike that sits exactly on a bound: unrounded,
+// 2.05·120/100 = 2.4599999999999995 (drops the 2.46 strike) and
+// 2.2·90/100 = 1.9800000000000002 (drops the 1.98 strike).
 func TestMoneynessBoundsAreCleanAndInclusive(t *testing.T) {
 	if low, high := moneynessBounds(100, 15); low != 85 || high != 115 {
 		t.Fatalf("bounds = %v / %v", low, high)
 	}
-	if low, high := moneynessBounds(123.45, 15); low != 104.9325 || high != 141.9675 {
-		t.Fatalf("bounds = %v / %v", low, high)
+	if _, high := moneynessBounds(2.05, 20); high != 2.46 {
+		t.Fatalf("upper bound = %v, want exactly 2.46", high)
 	}
-	// 0.1 + 0.2 style noise: a strike exactly on the upper bound stays in.
-	chain := &model.OptionChain{Expirations: []model.OptionChainExpiry{{Expiration: "20270115",
-		Puts: []model.OptionQuote{{Strike: 2.7}, {Strike: 3}, {Strike: 3.3}, {Strike: 3.4}}}}}
-	view := buildChainView(chain, chainFilter{Mode: chainModeMoneyness, Pct: 10}, spotRef{Price: 3})
-	if got := strikesOf(view.Chain.Expirations[0].Puts); !reflect.DeepEqual(got, []float64{2.7, 3, 3.3}) {
-		t.Fatalf("puts = %v", got)
+	if low, _ := moneynessBounds(2.2, 10); low != 1.98 {
+		t.Fatalf("lower bound = %v, want exactly 1.98", low)
 	}
+	upper := &model.OptionChain{Expirations: []model.OptionChainExpiry{{Expiration: "20270115",
+		Puts: []model.OptionQuote{{Strike: 2}, {Strike: 2.46}, {Strike: 2.5}}}}}
+	if got := strikesOf(buildChainView(upper, chainFilter{Mode: chainModeMoneyness, Pct: 20}, spotRef{Price: 2.05}).Chain.Expirations[0].Puts); !reflect.DeepEqual(got, []float64{2, 2.46}) {
+		t.Fatalf("upper-bound strike dropped: %v", got)
+	}
+	lower := &model.OptionChain{Expirations: []model.OptionChainExpiry{{Expiration: "20270115",
+		Puts: []model.OptionQuote{{Strike: 1.9}, {Strike: 1.98}, {Strike: 2.2}}}}}
+	if got := strikesOf(buildChainView(lower, chainFilter{Mode: chainModeMoneyness, Pct: 10}, spotRef{Price: 2.2}).Chain.Expirations[0].Puts); !reflect.DeepEqual(got, []float64{1.98, 2.2}) {
+		t.Fatalf("lower-bound strike dropped: %v", got)
+	}
+}
+
+// fakeChainSource drives fetchChainWithSpot without a broker.
+type fakeChainSource struct {
+	chain      *model.OptionChain
+	chainErr   error
+	chainDelay time.Duration
+	quote      *model.StockQuote
+	quoteErr   error
+	quoteHang  bool // block until the context is cancelled
+	quoteCalls atomic.Int32
+	quoteEnded atomic.Bool
+}
+
+func (f *fakeChainSource) GetOptionChain(context.Context, string, string) (*model.OptionChain, error) {
+	time.Sleep(f.chainDelay)
+	return f.chain, f.chainErr
+}
+
+func (f *fakeChainSource) GetQuote(ctx context.Context, _ string) (*model.StockQuote, error) {
+	f.quoteCalls.Add(1)
+	defer f.quoteEnded.Store(true)
+	if f.quoteHang {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return f.quote, f.quoteErr
+}
+
+func TestFetchChainWithSpot(t *testing.T) {
+	ctx := context.Background()
+	chain := windowChain()
+
+	t.Run("no window requested: no quote is fetched", func(t *testing.T) {
+		src := &fakeChainSource{chain: chain, quote: &model.StockQuote{Last: 100}}
+		got, quote, err := fetchChainWithSpot(ctx, src, "TEST", "", false, time.Second)
+		if err != nil || got != chain || quote != nil || src.quoteCalls.Load() != 0 {
+			t.Fatalf("got %v %v %v, quote calls %d", got, quote, err, src.quoteCalls.Load())
+		}
+	})
+	t.Run("window requested: quote is fetched and returned", func(t *testing.T) {
+		src := &fakeChainSource{chain: chain, quote: &model.StockQuote{Last: 100}}
+		got, quote, err := fetchChainWithSpot(ctx, src, "TEST", "", true, time.Second)
+		if err != nil || got != chain || quote == nil || quote.Last != 100 || src.quoteCalls.Load() != 1 {
+			t.Fatalf("got %v %v %v, quote calls %d", got, quote, err, src.quoteCalls.Load())
+		}
+	})
+	t.Run("quote failure is not fatal", func(t *testing.T) {
+		src := &fakeChainSource{chain: chain, quote: &model.StockQuote{Last: 100}, quoteErr: errors.New("no subscription")}
+		got, quote, err := fetchChainWithSpot(ctx, src, "TEST", "", true, time.Second)
+		if err != nil || got != chain || quote != nil {
+			t.Fatalf("got %v %v %v", got, quote, err)
+		}
+	})
+	t.Run("chain error: returned, and the quote request has unwound first", func(t *testing.T) {
+		src := &fakeChainSource{chainErr: errors.New("chain down"), quoteHang: true}
+		started := time.Now()
+		_, _, err := fetchChainWithSpot(ctx, src, "TEST", "", true, time.Minute)
+		if err == nil || err.Error() != "chain down" {
+			t.Fatalf("err = %v", err)
+		}
+		// The caller disconnects the broker right after: the in-flight quote
+		// must already be cancelled and finished, not still running.
+		if !src.quoteEnded.Load() {
+			t.Fatal("returned while the quote request was still in flight")
+		}
+		if time.Since(started) > spotDrainGrace {
+			t.Fatalf("took %s: did not cancel the quote", time.Since(started))
+		}
+	})
+	t.Run("hung quote: chain still returned after the timeout", func(t *testing.T) {
+		src := &fakeChainSource{chain: chain, quoteHang: true}
+		started := time.Now()
+		got, quote, err := fetchChainWithSpot(ctx, src, "TEST", "", true, 50*time.Millisecond)
+		if err != nil || got != chain || quote != nil {
+			t.Fatalf("got %v %v %v", got, quote, err)
+		}
+		if elapsed := time.Since(started); elapsed < 50*time.Millisecond || elapsed > spotDrainGrace {
+			t.Fatalf("elapsed = %s", elapsed)
+		}
+		if !src.quoteEnded.Load() {
+			t.Fatal("returned while the quote request was still in flight")
+		}
+	})
+	t.Run("chain that carries its own price does not wait for the quote", func(t *testing.T) {
+		priced := &model.OptionChain{UnderlyingPrice: 101}
+		src := &fakeChainSource{chain: priced, quoteHang: true}
+		started := time.Now()
+		got, quote, err := fetchChainWithSpot(ctx, src, "TEST", "", true, time.Minute)
+		if err != nil || got != priced || quote != nil || time.Since(started) > spotDrainGrace {
+			t.Fatalf("got %v %v %v in %s", got, quote, err, time.Since(started))
+		}
+	})
+	t.Run("the two requests run in parallel", func(t *testing.T) {
+		src := &fakeChainSource{chain: chain, chainDelay: 150 * time.Millisecond, quote: &model.StockQuote{Last: 100}}
+		if _, quote, _ := fetchChainWithSpot(ctx, src, "TEST", "", true, time.Second); quote == nil {
+			t.Fatal("quote missing")
+		}
+		// The quote finished while the chain was still being fetched.
+		if !src.quoteEnded.Load() {
+			t.Fatal("quote did not run alongside the chain")
+		}
+	})
 }

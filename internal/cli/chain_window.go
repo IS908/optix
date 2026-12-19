@@ -25,9 +25,6 @@ const (
 	chainModeMoneyness = "moneyness"
 	chainModeStrikes   = "strikes"
 	chainModeAll       = "all"
-
-	// strikeEps absorbs float noise when comparing a strike with a window bound.
-	strikeEps = 1e-9
 )
 
 // chainFilter is the validated request: which strikes and which side to keep.
@@ -43,6 +40,7 @@ type chainFlags struct {
 	moneyness    float64
 	moneynessSet bool // --moneyness given explicitly (not just its default)
 	strikes      int
+	strikesSet   bool // --strikes given explicitly
 	allStrikes   bool
 	right        string
 }
@@ -61,11 +59,13 @@ func resolveChainFilter(f chainFlags) (chainFilter, error) {
 	default:
 		return out, fmt.Errorf("invalid --right %q: use P or C", f.right)
 	}
-	if f.strikes < 0 {
+	// An explicit --strikes must be usable: 0 or a negative count is an error,
+	// not a silent fall-back to the default window.
+	if f.strikes < 0 || (f.strikesSet && f.strikes == 0) {
 		return out, fmt.Errorf("invalid --strikes %d: must be a positive number of strikes per side", f.strikes)
 	}
 	chosen := 0
-	for _, on := range []bool{f.moneynessSet, f.strikes > 0, f.allStrikes} {
+	for _, on := range []bool{f.moneynessSet, f.strikesSet || f.strikes > 0, f.allStrikes} {
 		if on {
 			chosen++
 		}
@@ -79,7 +79,9 @@ func resolveChainFilter(f chainFlags) (chainFilter, error) {
 	case f.strikes > 0:
 		out.Mode, out.PerSide = chainModeStrikes, f.strikes
 	default:
-		if f.moneyness <= 0 || f.moneyness > 100 {
+		// Written as a positive test so NaN (which fails every comparison) is
+		// rejected too.
+		if !(f.moneyness > 0 && f.moneyness <= 100) {
 			return out, fmt.Errorf("invalid --moneyness %g: must be a percentage in (0, 100]", f.moneyness)
 		}
 		out.Mode, out.Pct = chainModeMoneyness, f.moneyness
@@ -143,25 +145,32 @@ type spotRef struct {
 // the broker supplied one, else the quote's last trade, else its close. A zero
 // Price means no usable spot.
 func chainSpot(chain *model.OptionChain, quote *model.StockQuote) spotRef {
-	if chain != nil && chain.UnderlyingPrice > 0 {
+	if chain != nil && usablePrice(chain.UnderlyingPrice) {
 		return spotRef{Price: chain.UnderlyingPrice, Basis: "chain"}
 	}
 	if quote != nil {
-		if quote.Last > 0 {
+		if usablePrice(quote.Last) {
 			return spotRef{Price: quote.Last, Basis: "last"}
 		}
-		if quote.Close > 0 {
+		if usablePrice(quote.Close) {
 			return spotRef{Price: quote.Close, Basis: "close"}
 		}
 	}
 	return spotRef{}
 }
 
+// usablePrice: positive and finite. NaN/±Inf would turn the window bounds into
+// values JSON cannot encode, so they count as "no price".
+func usablePrice(v float64) bool {
+	return v > 0 && !math.IsNaN(v) && !math.IsInf(v, 0)
+}
+
 // buildChainView applies the filter and returns a new chain; the input chain is
 // never modified. Rules:
 //   - --right always applies (it needs no spot);
-//   - moneyness keeps strikes in [spot·(1−pct), spot·(1+pct)], and always the
-//     strike nearest spot so a sparse chain never comes back empty;
+//   - moneyness keeps strikes in [spot·(1−pct), spot·(1+pct)]; an expiry with no
+//     strike inside keeps the single strike nearest spot instead of coming back
+//     empty, and a warning names it because that strike is OUTSIDE [low, high];
 //   - strikes keeps the N strikes at or below spot and the N above it;
 //   - without a usable spot the strike window cannot be computed: every strike
 //     is returned, Applied is false and a warning says so — never a guess.
@@ -172,6 +181,9 @@ func buildChainView(chain *model.OptionChain, f chainFilter, spot spotRef) chain
 		view.Window.Right = "P"
 	case model.OptionTypeCall:
 		view.Window.Right = "C"
+	}
+	if !usablePrice(spot.Price) {
+		spot = spotRef{}
 	}
 	if spot.Price > 0 {
 		price := spot.Price
@@ -214,7 +226,13 @@ func buildChainView(chain *model.OptionChain, f chainFilter, spot spotRef) chain
 			strikes := distinctStrikes(calls, puts)
 			keep := strikes
 			if windowed {
-				keep = selectStrikes(strikes, f, spot.Price)
+				var fellBack bool
+				keep, fellBack = selectStrikes(strikes, f, spot.Price)
+				if fellBack {
+					view.Warnings = append(view.Warnings, fmt.Sprintf(
+						"%s: no strike within the window; kept the nearest strike %g, which is outside [low, high]",
+						exp.Expiration, keep[0]))
+				}
 			}
 			kept := make(map[float64]bool, len(keep))
 			for _, k := range keep {
@@ -231,9 +249,11 @@ func buildChainView(chain *model.OptionChain, f chainFilter, spot spotRef) chain
 }
 
 // moneynessBounds returns the inclusive strike window spot·(1 ± pct/100),
-// rounded to 4 decimals. One function feeds both the selection and the reported
-// low/high, so the JSON never states a bound the filter did not use — and
-// 100 ±15% reads 115, not 115.00000000000001.
+// rounded to 4 decimals. The rounding is what makes the bounds inclusive in
+// practice: unrounded, 2.05 +20% is 2.4599999999999995 and would drop the 2.46
+// strike sitting exactly on the bound. One function feeds both the selection
+// and the reported low/high, so the JSON never states a bound the filter did
+// not use.
 func moneynessBounds(spot, pct float64) (low, high float64) {
 	round := func(v float64) float64 { return math.Round(v*1e4) / 1e4 }
 	return round(spot * (100 - pct) / 100), round(spot * (100 + pct) / 100)
@@ -256,28 +276,30 @@ func distinctStrikes(calls, puts []model.OptionQuote) []float64 {
 }
 
 // selectStrikes picks the strikes to keep from a sorted, distinct list.
-func selectStrikes(strikes []float64, f chainFilter, spot float64) []float64 {
+// fellBack reports the moneyness fallback: nothing was inside the window, so
+// the one strike returned is the nearest to spot and lies outside the bounds.
+func selectStrikes(strikes []float64, f chainFilter, spot float64) (keep []float64, fellBack bool) {
 	if len(strikes) == 0 {
-		return strikes
+		return strikes, false
 	}
 	switch f.Mode {
 	case chainModeMoneyness:
 		low, high := moneynessBounds(spot, f.Pct)
 		out := make([]float64, 0, len(strikes))
 		for _, k := range strikes {
-			if k >= low-strikeEps && k <= high+strikeEps {
+			if k >= low && k <= high {
 				out = append(out, k)
 			}
 		}
 		if len(out) == 0 {
-			// Sparse chain or a very tight window: keep the at-the-money strike
-			// rather than return an expiry with nothing in it.
-			out = append(out, nearestStrike(strikes, spot))
+			// Sparse chain, a very tight window, or spot outside the listed
+			// strikes: keep the nearest strike rather than an empty expiry.
+			return []float64{nearestStrike(strikes, spot)}, true
 		}
-		return out
+		return out, false
 	case chainModeStrikes:
 		// First index strictly above spot splits the list into ≤spot and >spot.
-		split := sort.Search(len(strikes), func(i int) bool { return strikes[i] > spot+strikeEps })
+		split := sort.Search(len(strikes), func(i int) bool { return strikes[i] > spot })
 		from, to := split-f.PerSide, split+f.PerSide
 		if from < 0 {
 			from = 0
@@ -285,9 +307,9 @@ func selectStrikes(strikes []float64, f chainFilter, spot float64) []float64 {
 		if to > len(strikes) {
 			to = len(strikes)
 		}
-		return strikes[from:to]
+		return strikes[from:to], false
 	default:
-		return strikes
+		return strikes, false
 	}
 }
 

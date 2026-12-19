@@ -12,6 +12,18 @@ above it.
 
 ## [Unreleased]
 
+### Changed
+
+- The agent skill text is split into a small always-loaded core and on-demand
+  reference files, with no behaviour change to any command. `SKILL.md` drops
+  from 31.8 KB to 11.7 KB and keeps the routing table, the everyday commands,
+  the full `chain` contract and the rules that are easy to get wrong
+  (`calendar.is_trading_day`, the four percent bases, `revenue_currency`);
+  `references/market-intel.md`, `intel-journal.md`, `account.md` and `setup.md`
+  carry the per-view field detail. `install.sh` and the release tarball now
+  ship `references/` next to `SKILL.md`, replace it as a whole on upgrade, and
+  refuse a bundle whose `SKILL.md` points to a file it does not contain.
+
 ## [0.17.1] - 2026-12-19
 
 ### Changed

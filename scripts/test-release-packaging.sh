@@ -96,6 +96,11 @@ test_build_release_includes_configs() {
 
     assert_tar_entry "$tarball" "$name/configs/portfolio.yaml"
     assert_tar_entry "$tarball" "$name/configs/sectors.json"
+    # SKILL.md points into references/: the bundle must ship every one of them.
+    local ref
+    for ref in "$ROOT"/skills/commands/optix/references/*.md; do
+        assert_tar_entry "$tarball" "$name/references/$(basename "$ref")"
+    done
 }
 
 test_release_installer_copies_configs() {
@@ -106,6 +111,7 @@ test_release_installer_copies_configs() {
     mkdir -p "$bundle/bin" "$bundle/python/src" "$bundle/skills/commands/optix" "$bundle/configs" "$fakebin" "$home"
     cp "$ROOT/skills/commands/optix/install.sh" "$bundle/install.sh"
     cp "$ROOT/skills/commands/optix/SKILL.md" "$bundle/SKILL.md"
+    cp -R "$ROOT/skills/commands/optix/references" "$bundle/references"
     cp "$ROOT/skills/commands/optix/skill-wrapper.sh" "$bundle/skill-wrapper.sh"
     cp "$ROOT/skills/commands/optix/optix.sh" "$bundle/skills/commands/optix/optix.sh"
     cp "$ROOT/python/pyproject.toml" "$bundle/python/pyproject.toml"
@@ -159,6 +165,66 @@ test_release_installer_copies_configs() {
 
 }
 
+# SKILL.md is the always-loaded core and points into references/ for detail.
+# The installer must ship them together, replace them together, and refuse a
+# bundle where they do not match.
+test_installer_ships_skill_references() {
+    local bundle="$TMPDIR/ref-bundle"
+    local fakebin="$TMPDIR/ref-fakebin"
+    local home="$TMPDIR/ref-home"
+    local skill="$home/.agents/skills/optix"
+
+    mkdir -p "$bundle/bin" "$bundle/python/src" "$bundle/skills/commands/optix" "$bundle/configs" "$fakebin" "$home"
+    cp "$ROOT/skills/commands/optix/install.sh" "$bundle/install.sh"
+    cp "$ROOT/skills/commands/optix/SKILL.md" "$bundle/SKILL.md"
+    cp -R "$ROOT/skills/commands/optix/references" "$bundle/references"
+    cp "$ROOT/skills/commands/optix/skill-wrapper.sh" "$bundle/skill-wrapper.sh"
+    cp "$ROOT/skills/commands/optix/optix.sh" "$bundle/skills/commands/optix/optix.sh"
+    cp "$ROOT/python/pyproject.toml" "$bundle/python/pyproject.toml"
+    cp "$ROOT/configs/portfolio.yaml" "$bundle/configs/portfolio.yaml"
+    cp "$ROOT/configs/sectors.json" "$bundle/configs/sectors.json"
+    touch "$bundle/bin/optix"
+    chmod +x "$bundle/install.sh" "$bundle/skill-wrapper.sh" "$bundle/skills/commands/optix/optix.sh" "$bundle/bin/optix"
+    write_fake_python "$fakebin"
+
+    HOME="$home" PATH="$fakebin:$PATH" "$bundle/install.sh" --agent generic >/dev/null
+
+    # Every reference file is installed next to SKILL.md, and every
+    # references/*.md path SKILL.md mentions resolves.
+    local ref linked count=0
+    for ref in "$ROOT"/skills/commands/optix/references/*.md; do
+        cmp -s "$ref" "$skill/references/$(basename "$ref")" ||
+            fail "installer did not copy references/$(basename "$ref")"
+        count=$((count + 1))
+    done
+    [[ "$count" -gt 0 ]] || fail "no reference files found in the source tree"
+    for linked in $(grep -o 'references/[a-z-]*\.md' "$skill/SKILL.md" | sort -u); do
+        test -f "$skill/$linked" || fail "SKILL.md points to missing $linked"
+    done
+
+    # A reinstall replaces the directory: a file dropped upstream must not linger.
+    touch "$skill/references/stale-from-old-version.md"
+    HOME="$home" PATH="$fakebin:$PATH" "$bundle/install.sh" --agent generic >/dev/null
+    test ! -e "$skill/references/stale-from-old-version.md" ||
+        fail "reinstall left a stale reference file behind"
+
+    # A bundle whose SKILL.md points to a file it does not ship is refused, and
+    # the working install is left as it was.
+    local runtime_before
+    runtime_before="$(readlink "$skill/.runtime")"
+    mv "$bundle/references/market-intel.md" "$bundle/market-intel.md.aside"
+    if HOME="$home" PATH="$fakebin:$PATH" "$bundle/install.sh" --agent generic >/dev/null 2>&1; then
+        fail "installer accepted a bundle missing a referenced file"
+    fi
+    mv "$bundle/market-intel.md.aside" "$bundle/references/market-intel.md"
+    mv "$bundle/references" "$bundle/references.aside"
+    if HOME="$home" PATH="$fakebin:$PATH" "$bundle/install.sh" --agent generic >/dev/null 2>&1; then
+        fail "installer accepted a bundle without references/"
+    fi
+    test -f "$skill/references/market-intel.md" || fail "a refused install removed the installed references"
+    [[ "$(readlink "$skill/.runtime")" == "$runtime_before" ]] || fail "a refused install switched the runtime"
+}
+
 test_release_installer_fails_when_optix_engine_install_fails() {
     local bundle="$TMPDIR/bad-python-bundle"
     local fakebin="$TMPDIR/bad-python-fakebin"
@@ -167,6 +233,7 @@ test_release_installer_fails_when_optix_engine_install_fails() {
     mkdir -p "$bundle/bin" "$bundle/python/src" "$bundle/skills/commands/optix" "$bundle/configs" "$fakebin" "$home"
     cp "$ROOT/skills/commands/optix/install.sh" "$bundle/install.sh"
     cp "$ROOT/skills/commands/optix/SKILL.md" "$bundle/SKILL.md"
+    cp -R "$ROOT/skills/commands/optix/references" "$bundle/references"
     cp "$ROOT/skills/commands/optix/skill-wrapper.sh" "$bundle/skill-wrapper.sh"
     cp "$ROOT/skills/commands/optix/optix.sh" "$bundle/skills/commands/optix/optix.sh"
     cp "$ROOT/python/pyproject.toml" "$bundle/python/pyproject.toml"
@@ -190,6 +257,7 @@ test_source_install_is_independent_and_dev_explicit() {
     mkdir -p "$source/.git" "$source/bin" "$source/python/.venv/bin" "$source/python/src" "$source/skills/commands/optix" "$source/configs" "$fakebin" "$home"
     touch "$source/Makefile"
     cp "$ROOT/skills/commands/optix/"{install.sh,SKILL.md,skill-wrapper.sh,optix.sh} "$source/skills/commands/optix/"
+    cp -R "$ROOT/skills/commands/optix/references" "$source/skills/commands/optix/references"
     cp "$ROOT/python/pyproject.toml" "$source/python/pyproject.toml"
     printf '#!/bin/sh\necho fixture-version\n' > "$source/bin/optix"
     chmod +x "$source/bin/optix"
@@ -352,6 +420,7 @@ test_source_install_is_independent_and_dev_explicit
 test_build_release_includes_configs
 test_real_cli_migration_and_fresh_environment
 test_release_installer_copies_configs
+test_installer_ships_skill_references
 test_malformed_legacy_config_restores_active_runtime
 test_release_installer_fails_when_optix_engine_install_fails
 test_skill_wrapper_adds_analysis_addr_for_python_commands

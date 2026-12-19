@@ -15,6 +15,7 @@
 #   optix-skill-$VERSION-$GOOS-$GOARCH/
 #   ├── install.sh
 #   ├── SKILL.md
+#   ├── references/*.md                            # detail files SKILL.md points to
 #   ├── skill-wrapper.sh
 #   ├── bin/optix                                  # cross-compiled
 #   ├── configs/{portfolio.yaml,sectors.json}
@@ -81,6 +82,7 @@ cp "$PROJECT_ROOT/configs/sectors.json" "$STAGE/configs/sectors.json"
 # --- Skill files (top-level) -------------------------------------------------
 echo "==> Copying skill files"
 cp "$PROJECT_ROOT/skills/commands/optix/SKILL.md"          "$STAGE/SKILL.md"
+cp -R "$PROJECT_ROOT/skills/commands/optix/references"     "$STAGE/references"
 cp "$PROJECT_ROOT/skills/commands/optix/skill-wrapper.sh"  "$STAGE/skill-wrapper.sh"
 cp "$PROJECT_ROOT/skills/commands/optix/install.sh"        "$STAGE/install.sh"
 chmod +x "$STAGE/skill-wrapper.sh" "$STAGE/install.sh"

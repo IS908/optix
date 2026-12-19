@@ -39,7 +39,7 @@ detect_mode() {
         echo "ERROR: cannot detect installation mode." >&2
         echo "  Expected either:" >&2
         echo "    • A source-tree checkout (.git + Makefile at \$SCRIPT_DIR/../../../)" >&2
-        echo "    • A release tarball (bin/optix + SKILL.md alongside install.sh)" >&2
+        echo "    • A release tarball (bin/optix + SKILL.md + references/ alongside install.sh)" >&2
         exit 1
     fi
 }
@@ -113,6 +113,23 @@ replace_link() {
     local value="$1" dest="$2" next="${2}.next.$$"
     ln -s "$value" "$next"
     if [[ "$(uname -s)" == Darwin ]]; then mv -fh "$next" "$dest"; else mv -fT "$next" "$dest"; fi
+}
+
+# SKILL.md and references/ are one unit: SKILL.md tells the agent to read files
+# under references/, so installing it without them would point the agent at
+# files that are not there. Refuse such a bundle before building anything.
+check_skill_bundle() {
+    local linked
+    if [[ ! -d "$SCRIPT_DIR/references" ]]; then
+        echo "ERROR: $SCRIPT_DIR/references is missing (SKILL.md points into it)" >&2
+        exit 1
+    fi
+    for linked in $(grep -o 'references/[a-z-]*\.md' "$SCRIPT_DIR/SKILL.md" | sort -u); do
+        if [[ ! -f "$SCRIPT_DIR/$linked" ]]; then
+            echo "ERROR: SKILL.md points to $linked, which is not in the bundle" >&2
+            exit 1
+        fi
+    done
 }
 
 check_legacy_data() {
@@ -239,6 +256,16 @@ install_canonical() {
 
     cp "$SCRIPT_DIR/SKILL.md" "$CANONICAL_DIR/SKILL.md"
     echo "  ✓ SKILL.md"
+
+    # SKILL.md is the always-loaded core; the per-topic detail it points to
+    # lives in references/ (presence checked up front by check_skill_bundle).
+    # The directory is replaced as a whole so a file removed in a newer version
+    # does not linger.
+    rm -rf "$CANONICAL_DIR/references.next"
+    cp -R "$SCRIPT_DIR/references" "$CANONICAL_DIR/references.next"
+    rm -rf "$CANONICAL_DIR/references"
+    mv "$CANONICAL_DIR/references.next" "$CANONICAL_DIR/references"
+    echo "  ✓ references/ ($(ls "$CANONICAL_DIR/references" | wc -l | tr -d ' ') files)"
 
     cp "$SCRIPT_DIR/skill-wrapper.sh" "$CANONICAL_DIR/bin/optix.sh"
     chmod +x "$CANONICAL_DIR/bin/optix.sh"
@@ -419,6 +446,7 @@ if [[ "$ROLLBACK" == true ]]; then
     exit 0
 fi
 detect_mode
+check_skill_bundle
 if [[ "$MODE" == source && "$DEV" == false ]]; then check_legacy_data "$PROJECT_ROOT"; fi
 build_runtime
 install_canonical

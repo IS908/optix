@@ -241,7 +241,8 @@ The skill auto-triggers when you ask the agent things like "查一下 AAPL 股�
 
 ```
 ~/.agents/skills/optix/         ← canonical bundle (one copy, all agents share)
-├── SKILL.md                     ← descriptor
+├── SKILL.md                     ← core descriptor (always loaded)
+├── references/*.md              ← per-topic detail, read on demand
 ├── bin/optix.sh                 ← entry wrapper
 ├── install.sh                   ← kept for later --uninstall --purge
 └── .runtime                     ← symlink (dev) OR real dir (release)

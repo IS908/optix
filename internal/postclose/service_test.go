@@ -519,6 +519,33 @@ func TestSnapshotKeepsDailyClosesWhen5mFetchFails(t *testing.T) {
 	if sourceLevel != 1 || perSymbol != 0 {
 		t.Fatalf("warnings = %+v", got.Movers.Warnings)
 	}
+	// The same cause is visible at the top level, next to watchlist_quotes:
+	// every row there has after_hours_price null and the reader must see why.
+	if len(got.Warnings) != 1 || !strings.HasPrefix(got.Warnings[0], "watchlist_quotes: ") || !strings.Contains(got.Warnings[0], "429") {
+		t.Fatalf("top-level warnings = %+v", got.Warnings)
+	}
+	// Without --all-watchlist there is no watchlist_quotes block to explain.
+	plain, _ := svc.Bundle(context.Background(), []string{"MU", "SKHY"})
+	if len(plain.Warnings) != 0 {
+		t.Fatalf("plain bundle top-level warnings = %+v", plain.Warnings)
+	}
+}
+
+func TestBundleSurfacesDailyFailureAtTopLevel(t *testing.T) {
+	src := bundleFixture()
+	src.dailyErr = errors.New("daily_bars: timeout")
+	svc := NewService(src, testSectorMap(), "<test>")
+	svc.Now = fridayNight
+	got, _ := svc.BundleWith(context.Background(), []string{"MU"}, BundleOptions{AllWatchlist: true})
+	var hit int
+	for _, w := range got.Warnings {
+		if strings.HasPrefix(w, "watchlist_quotes: ") && strings.Contains(w, "timeout") {
+			hit++
+		}
+	}
+	if hit != 1 {
+		t.Fatalf("top-level warnings = %+v", got.Warnings)
+	}
 }
 
 func TestSnapshotErrorsOnlyWhenBothSeriesFail(t *testing.T) {

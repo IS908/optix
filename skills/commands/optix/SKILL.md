@@ -287,12 +287,15 @@ bash bin/optix.sh postclose --all-watchlist --with-pulse --with-sectors --fresh-
 bash bin/optix.sh postclose --render-charts /abs/path/charts --format json
 ```
 
-All prices describe the **last completed regular session** (`session_date`;
+Quotes, movers and the sector card describe the **last completed regular
+session** (`session_date`;
 compare with `calendar.last_trading_day`) — run mid-session, the bundle still
 reports the previous finished session, sector card included. Closes come from
 official unadjusted daily bars — `basis: "approx"` plus a warning marks the
 degraded case where they had to be derived from 5m bars. If only the 5m fetch
 fails, official closes are still returned and just `after_hours_price` is null.
+With `--all-watchlist`, either source failing is also reported in the top-level
+`warnings[]`.
 Within 15 minutes of the bell a top-level warning notes that the daily close may
 not include the closing auction yet; the 16:30 checkpoint is unaffected.
 
@@ -329,11 +332,19 @@ Flags:
   yfinance only has a revenue consensus for the *next* report, and reported
   revenue only after its quarterly income statement catches up. Absent means
   "not available", never zero. **They are in `revenue_currency` — the issuer's
-  reporting currency (TWD for TSM, KRW for SK hynix, CNY for BABA), NOT USD
-  like the EPS.** Always quote the currency; `"unknown"` means Yahoo did not
+  reporting currency (TWD for TSM, KRW for SK hynix, CNY for BABA), not
+  necessarily USD.** Always quote the currency; `"unknown"` means Yahoo did not
   say, so do not assume dollars.
+- `eps_estimate` / `eps_reported` carry **no currency label**: Yahoo does not
+  state one and it varies by issuer (some ADRs report per-share figures in the
+  home currency). Do not write an ADR's EPS as dollars; `surprise_label` and
+  `eps_surprise_pct` are ratios and are safe to quote either way.
 - `--with-pulse` → `pulse` (the postclose-view pulse, same schema as
-  `pulse --view postclose --format json`); `--with-sectors` → `sectors[]` (same
+  `pulse --view postclose --format json`). **The `pulse` block is always the
+  market as of now**, not the last completed session: run mid-session it shows
+  live index levels next to the previous session's closes. Trust each asset's
+  `basis` / `as_of`, and compare `calendar.today_et` with
+  `calendar.last_trading_day`. `--with-sectors` → `sectors[]` (same
   row shape as pulse's `sectors[]`, but always the last completed session) plus
   `sectors_missing[]` for ETFs that could not be priced.
 - `--render-charts <dir>` writes `sectors_overview.png` and

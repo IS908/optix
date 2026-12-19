@@ -449,9 +449,10 @@ def _attach_revenue(ticker, rows: list, event_dates: list, now) -> None:
                     break
     if attached:
         # Revenue is in the issuer's REPORTING currency (TWD for TSM, KRW for SK
-        # hynix, CNY for BABA), not the USD the EPS and share price are quoted
-        # in. Label it, or a reader takes 1.7e12 TWD for dollars. None = Yahoo
-        # did not say; the Go side then labels it "unknown", never USD.
+        # hynix, CNY for BABA), not necessarily the USD the share price is
+        # quoted in. Label it, or a reader takes 1.7e12 TWD for dollars. None =
+        # Yahoo did not say; the Go side then labels it "unknown", never USD.
+        # (EPS has no currency label from Yahoo and varies by issuer.)
         currency = _financial_currency(ticker)
         for i in attached:
             rows[i]["revenue_currency"] = currency

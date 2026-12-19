@@ -21,9 +21,10 @@ type EarningsReport struct {
 	RevenueEstimate *float64 `json:"revenue_estimate,omitempty"`
 	RevenueReported *float64 `json:"revenue_reported,omitempty"`
 	// RevenueCurrency is the ISSUER'S REPORTING currency the revenue figures are
-	// in — TWD for TSM, KRW for SK hynix, CNY for BABA — not the USD the EPS and
-	// the share price are quoted in. Present whenever a revenue figure is;
-	// "unknown" when Yahoo did not say (never assume USD).
+	// in — TWD for TSM, KRW for SK hynix, CNY for BABA — not necessarily the USD
+	// the share price is quoted in. Present whenever a revenue figure is;
+	// "unknown" when Yahoo did not say (never assume USD). The EPS fields carry
+	// no currency at all: Yahoo does not label it and it varies by issuer.
 	RevenueCurrency string `json:"revenue_currency,omitempty"`
 	SurpriseLabel   string `json:"surprise_label"`
 	Stale           bool   `json:"stale"`

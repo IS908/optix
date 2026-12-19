@@ -136,7 +136,12 @@ func normalizeUpcomingDays(days int) int {
 type sessionSnapshot struct {
 	quotes   []Mover
 	warnings []string
-	err      error
+	// sourceWarnings: the subset of warnings that says a whole data source
+	// failed (not one symbol). The bundle repeats these at the top level so a
+	// consumer reading only watchlist_quotes + warnings sees why every row
+	// lost its after-hours price or went approx.
+	sourceWarnings []string
+	err            error
 }
 
 // snapshot fetches the 5m and daily series concurrently (two independent
@@ -173,11 +178,14 @@ func (s *Service) snapshot(ctx context.Context, symbols []string, inWL map[strin
 	// half-filled map behind for BuildSessionQuotes to trust.
 	if dailyErr != nil {
 		daily = nil
-		snap.warnings = append(snap.warnings, "movers: 官方日线获取失败，收盘价降级为 5m bar 推导: "+dailyErr.Error())
+		snap.sourceWarnings = append(snap.sourceWarnings, "官方日线获取失败，收盘价降级为 5m bar 推导: "+dailyErr.Error())
 	}
 	if barsErr != nil {
 		bars = nil
-		snap.warnings = append(snap.warnings, "movers: 5m bar 获取失败，盘后价缺席（收盘价仍取官方日线）: "+barsErr.Error())
+		snap.sourceWarnings = append(snap.sourceWarnings, "5m bar 获取失败，盘后价缺席（收盘价仍取官方日线）: "+barsErr.Error())
+	}
+	for _, w := range snap.sourceWarnings {
+		snap.warnings = append(snap.warnings, "movers: "+w)
 	}
 	quotes, warnings := BuildSessionQuotes(daily, bars, inWL, now)
 	snap.quotes = quotes
@@ -338,6 +346,9 @@ func (s *Service) BundleWith(ctx context.Context, watchlist []string, opts Bundl
 		out.WatchlistNote = watchlistNote
 		if snap.err != nil {
 			out.Warnings = append(out.Warnings, "watchlist_quotes: "+snap.err.Error())
+		}
+		for _, w := range snap.sourceWarnings {
+			out.Warnings = append(out.Warnings, "watchlist_quotes: "+w)
 		}
 	}
 	return out, nil

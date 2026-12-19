@@ -15,6 +15,7 @@
 #   optix-skill-$VERSION-$GOOS-$GOARCH/
 #   ├── install.sh
 #   ├── SKILL.md
+#   ├── references/*.md                            # detail files SKILL.md points to
 #   ├── skill-wrapper.sh
 #   ├── bin/optix                                  # cross-compiled
 #   ├── configs/{portfolio.yaml,sectors.json}
@@ -81,6 +82,12 @@ cp "$PROJECT_ROOT/configs/sectors.json" "$STAGE/configs/sectors.json"
 # --- Skill files (top-level) -------------------------------------------------
 echo "==> Copying skill files"
 cp "$PROJECT_ROOT/skills/commands/optix/SKILL.md"          "$STAGE/SKILL.md"
+cp -R "$PROJECT_ROOT/skills/commands/optix/references"     "$STAGE/references"
+# install.sh refuses a bundle whose skill text points to a missing reference
+# file; fail the build here instead of on the user's machine.
+for linked in $(grep -ho 'references/[A-Za-z0-9._/-]*\.md' "$STAGE/SKILL.md" "$STAGE"/references/*.md | sort -u); do
+    [[ -f "$STAGE/$linked" ]] || { echo "ERROR: the skill text points to $linked, which is not in the bundle" >&2; exit 1; }
+done
 cp "$PROJECT_ROOT/skills/commands/optix/skill-wrapper.sh"  "$STAGE/skill-wrapper.sh"
 cp "$PROJECT_ROOT/skills/commands/optix/install.sh"        "$STAGE/install.sh"
 chmod +x "$STAGE/skill-wrapper.sh" "$STAGE/install.sh"

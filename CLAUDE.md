@@ -274,7 +274,9 @@ Each runtime owns its Python venv. Explicit `--dev` links a built source checkou
 Persistent databases live outside runtime directories. Old data and incompatible rollback targets are guarded; consult `docs/storage-and-upgrades.md` before changing installation behavior.
 The wrapper resolves `$OPTIX_HOME` → `<skill>/.runtime` → `command -v optix`.
 
-When changing skill behavior, edit `skills/commands/optix/SKILL.md` (descriptor) and `optix.sh` (orchestration: Python server lifecycle, IBKR probe, port resolution). The skill wrapper itself (`skill-wrapper.sh`) should rarely change — it's just a thin redirector.
+The skill text is split to keep the always-loaded part small: `SKILL.md` is the core (routing table, everyday commands, and the rules that are easy to get wrong), and `references/*.md` hold per-topic detail the agent reads on demand (`market-intel.md`, `intel-journal.md`, `account.md`, `setup.md`). `install.sh` and `scripts/build-release.sh` ship `references/` alongside `SKILL.md` and refuse a bundle where `SKILL.md` points to a missing file. A caveat that must hold even when the agent skips the reference file belongs in `SKILL.md`.
+
+When changing skill behavior, edit `skills/commands/optix/SKILL.md` (core descriptor) or the matching `references/*.md`, and `optix.sh` (orchestration: Python server lifecycle, IBKR probe, port resolution). The skill wrapper itself (`skill-wrapper.sh`) should rarely change — it's just a thin redirector.
 
 ## Common Gotchas
 

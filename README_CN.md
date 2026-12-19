@@ -201,7 +201,8 @@ Web UI 启动后还会运行交易日记后台同步定时器（`--journal-sync-
 
 ```
 ~/.agents/skills/optix/         ← canonical bundle（一份，所有 agent 共享）
-├── SKILL.md                     ← skill 描述
+├── SKILL.md                     ← skill 核心描述（始终加载）
+├── references/*.md              ← 分主题细节，按需读取
 ├── bin/optix.sh                 ← 入口 wrapper
 ├── install.sh                   ← 留作日后 --uninstall --purge 用
 └── .runtime                     ← symlink (dev) 或 真目录 (release)

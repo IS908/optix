@@ -62,6 +62,19 @@ func (f *postcloseFlags) normalize() error {
 	return nil
 }
 
+// pulseLiveWarning flags the one moment the pulse block and the rest of the
+// brief describe different things: during the regular session the quotes,
+// movers and sectors are the PREVIOUS session's closes while pulse is the
+// market right now — and the postclose view still labels its indices
+// basis "frozen", so the block cannot say so itself.
+func pulseLiveWarning(now time.Time) string {
+	if intel.PhaseAt(now) != intel.PhaseIntraday {
+		return ""
+	}
+	return "pulse: 当前为盘中，pulse 块是此刻行情（指数 basis 标注为 frozen 但并未收盘），" +
+		"而 watchlist_quotes / movers / sectors 为上一交易日收盘；收盘后重跑可得同一交易日数据"
+}
+
 func (f postcloseFlags) bundleOptions() postclose.BundleOptions {
 	return postclose.BundleOptions{AllWatchlist: f.allWatchlist, FreshOnly: f.freshOnly, UpcomingDays: f.upcomingDays}
 }
@@ -170,6 +183,9 @@ uses the local Python's matplotlib).`,
 				} else {
 					dto := intel.ToPulseDTO(pulseSnap, false, now)
 					out.Pulse = &dto
+					if w := pulseLiveWarning(now); w != "" {
+						out.Warnings = append(out.Warnings, w)
+					}
 				}
 			}
 			if f.chartsDir != "" {

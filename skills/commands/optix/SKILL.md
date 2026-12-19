@@ -342,9 +342,11 @@ Flags:
 - `--with-pulse` → `pulse` (the postclose-view pulse, same schema as
   `pulse --view postclose --format json`). **The `pulse` block is always the
   market as of now**, not the last completed session: run mid-session it shows
-  live index levels next to the previous session's closes. Trust each asset's
-  `basis` / `as_of`, and compare `calendar.today_et` with
-  `calendar.last_trading_day`. `--with-sectors` → `sectors[]` (same
+  live index levels next to the previous session's closes, and a top-level
+  warning says so. Inside this block `basis: "frozen"` on an index is assigned
+  by the postclose view and `as_of` is the fetch time — neither proves the
+  market has closed. Decide from `calendar` (`today_et` vs `last_trading_day`)
+  and that warning. `--with-sectors` → `sectors[]` (same
   row shape as pulse's `sectors[]`, but always the last completed session) plus
   `sectors_missing[]` for ETFs that could not be priced.
 - `--render-charts <dir>` writes `sectors_overview.png` and

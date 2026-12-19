@@ -36,7 +36,8 @@ above it.
   issuer's reporting currency, which for ADRs is not USD (#222).
 - `optix postclose --with-pulse --with-sectors` aggregates a full close brief in
   one command (`pulse`, `sectors[]` + `sectors_missing[]` for the last completed
-  session), and `--render-charts <dir>` writes `sectors_overview.png` and
+  session; a mid-session run warns that the `pulse` block is the live market
+  while the rest is the previous close), and `--render-charts <dir>` writes `sectors_overview.png` and
   `watchlist_movers.png` with the local Python's matplotlib (#222).
 
 ### Fixed

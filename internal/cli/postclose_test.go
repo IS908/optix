@@ -4,8 +4,10 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/IS908/optix/internal/intel"
+	"github.com/IS908/optix/internal/intelshared"
 	"github.com/IS908/optix/internal/marketdata"
 	"github.com/IS908/optix/internal/postclose"
 )
@@ -120,5 +122,30 @@ func TestPostcloseFlagsNormalize(t *testing.T) {
 	}
 	if err := (&postcloseFlags{format: "yaml"}).normalize(); err == nil {
 		t.Error("invalid --format must be rejected")
+	}
+}
+
+// --with-pulse mid-session: pulse is the market now while everything else is
+// the previous close, and the postclose view still marks indices "frozen" —
+// only this warning tells the reader.
+func TestPulseLiveWarningOnlyDuringRegularSession(t *testing.T) {
+	ny := intelshared.NY()
+	cases := []struct {
+		at   time.Time
+		want bool
+	}{
+		{time.Date(2026, 12, 18, 8, 0, 0, 0, ny), false},  // premarket: cash indices still at the prior close
+		{time.Date(2026, 12, 18, 9, 30, 0, 0, ny), true},  // open
+		{time.Date(2026, 12, 18, 15, 59, 0, 0, ny), true}, // last minute
+		{time.Date(2026, 12, 18, 16, 0, 0, 0, ny), false}, // closed
+		{time.Date(2026, 12, 24, 12, 59, 0, 0, ny), true}, // half day, before 13:00
+		{time.Date(2026, 12, 24, 13, 0, 0, 0, ny), false}, // half day close
+		{time.Date(2026, 12, 19, 11, 0, 0, 0, ny), false}, // Saturday
+		{time.Date(2026, 12, 25, 11, 0, 0, 0, ny), false}, // holiday
+	}
+	for _, c := range cases {
+		if got := pulseLiveWarning(c.at) != ""; got != c.want {
+			t.Errorf("pulseLiveWarning(%s) present = %v, want %v", c.at.Format(time.RFC3339), got, c.want)
+		}
 	}
 }

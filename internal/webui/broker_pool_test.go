@@ -2,6 +2,7 @@ package webui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -850,5 +851,23 @@ func TestPoolCloseBoundedWhenSlotMutexHeldByInFlightReconnect(t *testing.T) {
 	}
 	if n := atomic.LoadInt32(&brokerA.disconnCalls); n != 0 {
 		t.Errorf("locked slot disconnCalls = %d, want 0 — its goroutine must still be waiting on the held mutex, not somehow past it", n)
+	}
+}
+
+// A connection whose broker reported ErrUnresponsive still has its socket
+// open, but must not go straight back into the pool (#226).
+func TestPooledConnUsableAfter(t *testing.T) {
+	live := &pooledConn{b: &mockBroker{connected: true}}
+	dead := &pooledConn{b: &mockBroker{connected: false}}
+	unresponsive := fmt.Errorf("get quote AAPL: %w", fmt.Errorf("GetHistoricalBars AAPL: %w", broker.ErrUnresponsive))
+
+	if !live.usableAfter(errors.New("no security definition")) {
+		t.Error("an ordinary request error on a live connection must keep it in the pool")
+	}
+	if live.usableAfter(unresponsive) {
+		t.Error("a connection that reported ErrUnresponsive must be reconnected, not reused")
+	}
+	if dead.usableAfter(errors.New("boom")) {
+		t.Error("a disconnected connection is never usable")
 	}
 }

@@ -51,7 +51,8 @@ point bundled with this skill. The blocks below omit that prefix. Replace
 | 安装、数据库路径、迁移、IBKR 端口 / setup, storage | `data status` | no | `references/setup.md` |
 
 ¹ Falls back to delayed Yahoo Finance data when IBKR is unreachable, or is
-connected but not answering requests (checked once on connect, about 5s).
+connected but not answering requests (checked once on connect; a silent
+Gateway costs about 5s before the fallback, a healthy one about 0.1s).
 
 `pulse` / `premarket` / `postclose` / `event` / `intel` need neither IBKR nor the
 Python engine.

@@ -2,6 +2,7 @@ package webui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"sync"
@@ -118,6 +119,16 @@ func (c *pooledConn) sourceName() string {
 // sole ownership between acquire and release).
 func (c *pooledConn) isConnected() bool {
 	return c.b != nil && c.b.IsConnected()
+}
+
+// usableAfter reports whether the connection can go back into the pool as it
+// is after a request on it failed with err. A broker that reports
+// broker.ErrUnresponsive still has its socket open — isConnected() stays true
+// — but has stopped answering, so handing it to the next caller would only
+// cost that caller the same reply window. It is sent through reconnect
+// instead, where FallbackBroker probes the primary again (#226).
+func (c *pooledConn) usableAfter(err error) bool {
+	return c.isConnected() && !errors.Is(err, broker.ErrUnresponsive)
 }
 
 // brokerPool manages a bounded set of persistent IBKR broker connections for

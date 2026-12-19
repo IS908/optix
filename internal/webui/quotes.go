@@ -260,7 +260,7 @@ func (s *Server) doFetchSingleQuote(ctx context.Context, symbol string) (*QuoteT
 	svc := server.NewMarketDataService(conn.b, s.store)
 	q, err := svc.GetQuote(ctx, symbol)
 	if err != nil {
-		healthy = conn.isConnected()
+		healthy = conn.usableAfter(err)
 		return nil, fmt.Errorf("get quote %s: %w", symbol, err)
 	}
 

@@ -16,6 +16,7 @@ import (
 	"github.com/IS908/optix/internal/broker/ibkr"
 	"github.com/IS908/optix/internal/datastore/sqlite"
 	"github.com/IS908/optix/internal/server"
+	"github.com/IS908/optix/pkg/model"
 	"github.com/spf13/cobra"
 )
 
@@ -295,6 +296,15 @@ func runWatchlistAnalysis(ctx context.Context, forecastDays int32, capital float
 			}
 			fmt.Fprintf(logw, "  ⚠️  %s: fetch error: %v — skipping\n", sym, fetchErr)
 			entries = append(entries, analyzeWatchlistEntry{Symbol: sym, Error: fmt.Sprintf("fetch error: %v", fetchErr)})
+			if errors.Is(fetchErr, broker.ErrUnresponsive) {
+				// The broker stopped answering mid-run. Every remaining symbol
+				// would wait out the same reply windows, so stop instead of
+				// spending the rest of the watchlist on timeouts (#226).
+				rest := items[i+1:]
+				fmt.Fprintf(logw, "\n⚠️  IBKR stopped answering requests; skipping the remaining %d symbol(s)\n", len(rest))
+				entries = append(entries, unattemptedWatchlistEntries(rest)...)
+				break
+			}
 			continue
 		}
 
@@ -348,6 +358,20 @@ func runWatchlistAnalysis(ctx context.Context, forecastDays int32, capital float
 
 	fmt.Fprintf(logw, "\n✅ Watchlist analysis complete (%d symbols)\n", len(items))
 	return nil
+}
+
+// unattemptedWatchlistEntries records the symbols a watchlist run never got
+// to because the broker stopped answering, so the JSON output still accounts
+// for every watchlist symbol.
+func unattemptedWatchlistEntries(rest []model.WatchlistItem) []analyzeWatchlistEntry {
+	entries := make([]analyzeWatchlistEntry, 0, len(rest))
+	for _, item := range rest {
+		entries = append(entries, analyzeWatchlistEntry{
+			Symbol: strings.ToUpper(item.Symbol),
+			Error:  "skipped: IBKR stopped answering requests",
+		})
+	}
+	return entries
 }
 
 func watchlistAnalysisExit(successes int, firstFetchErr, firstAnalyzeErr error) error {

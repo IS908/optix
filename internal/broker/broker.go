@@ -32,14 +32,14 @@ type MarketDepthFetcher interface {
 	GetMarketDepth(ctx context.Context, symbol string, levels int) (*model.MarketDepth, error)
 }
 
-// ErrOINotSupported is returned by brokers that cannot provide per-contract
-// Open Interest.
 // ErrUnresponsive is returned when a broker is connected at the transport
 // level — the socket is open and the API handshake completed — but does not
 // answer a request within its reply window. IB Gateway does this while it is
 // up but cut off from IB's servers (observed around its nightly reset): every
-// request is accepted and none is answered. Callers must treat it like an
-// unreachable broker, not wait for a reply that will never come (#226).
+// request is accepted and none is answered. It means "this connection is no
+// longer worth using": FallbackBroker falls back on it at connect time, the
+// web UI pool reconnects a slot that reported it, and a watchlist run stops
+// instead of waiting out the same window for every remaining symbol (#226).
 var ErrUnresponsive = errors.New("broker is connected but not answering requests")
 
 // ReadinessProber is implemented by brokers that can check, right after
@@ -53,6 +53,8 @@ type ReadinessProber interface {
 	Probe(ctx context.Context) error
 }
 
+// ErrOINotSupported is returned by brokers that cannot provide per-contract
+// Open Interest.
 var ErrOINotSupported = errors.New("broker does not support per-contract Open Interest")
 
 // ErrMarketDepthNotSupported is returned by brokers that cannot provide
